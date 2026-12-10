@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">J.A.R.V.I.S.</string>
+    <string name="nav_chat">Conversa</string>
+    <string name="nav_files">Arquivos</string>
+    <string name="nav_tasks">Tarefas</string>
+    <string name="nav_memory">Memória</string>
+    <string name="nav_models">Modelos</string>
+    <string name="nav_sync">Sincronização</string>
+    <string name="nav_diagnostics">Diagnóstico</string>
+    <string name="nav_settings">Configurações</string>
+    <string name="engine_unavailable_title">Motor local indisponível</string>
+    <string name="engine_unavailable_summary">Nenhuma resposta foi simulada. Importe e carregue um modelo GGUF compatível com ARM64 na aba Modelos.</string>
+    <string name="chat_input_placeholder">Digite uma mensagem ou instrução…</string>
+    <string name="action_send">Enviar</string>
+    <string name="action_cancel">Cancelar</string>
+    <string name="action_new_conversation">Nova conversa</string>
+    <string name="action_save">Salvar</string>
+    <string name="action_delete">Excluir</string>
+    <string name="action_edit">Editar</string>
+    <string name="action_confirm">Confirmar</string>
+    <string name="action_close">Fechar</string>
+    <string name="action_refresh">Atualizar</string>
+    <string name="value_not_measured">Não medido</string>
+    <string name="value_unavailable">Indisponível</string>
+</resources>

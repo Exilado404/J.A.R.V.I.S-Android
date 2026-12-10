@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>J.A.R.V.I.S. — Painel E2EE Cloudflare D1</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>J.A.R.V.I.S. • Painel de Sincronização E2EE</h1>
+      <p class="subtitle">Cloudflare Workers + D1 • Zero Plaintext • Controle por Época</p>
+    </div>
+    <div id="health-pill" class="pill pill-neutral">Verificando serviço…</div>
+  </header>
+
+  <main class="container">
+    <section class="notice-card">
+      <strong>Garantia Zero Plaintext:</strong> Este servidor armazena apenas chaves públicas Ed25519/X25519, nonces, envelopes cifrados e eventos cifrados com XChaCha20-Poly1305. Nenhuma memória privada ou texto claro transita ou é armazenado no D1.
+    </section>
+
+    <section class="card auth-card">
+      <h2>Autenticação Administrativa</h2>
+      <p class="muted">Informe o segredo <code>JARVIS_ADMIN_TOKEN</code> configurado no Worker (mantido apenas no <code>sessionStorage</code> desta aba).</p>
+      <div class="auth-row">
+        <input id="admin-token-input" type="password" placeholder="JARVIS_ADMIN_TOKEN" autocomplete="off" />
+        <button id="connect-btn" type="button">Conectar &amp; Atualizar</button>
+        <button id="clear-btn" type="button" class="secondary">Limpar sessão</button>
+      </div>
+      <div id="error-banner" class="error-banner hidden"></div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <h2>Cofres (vault_state)</h2>
+        <div id="vaults-container" class="table-wrap muted">Conecte com o token administrativo para visualizar os cofres.</div>
+      </div>
+
+      <div class="card">
+        <h2>Dispositivos Pareados</h2>
+        <div id="devices-container" class="table-wrap muted">Aguardando autenticação administrativa…</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Registro de Eventos Cifrados (Últimos 40)</h2>
+      <div id="events-container" class="table-wrap muted">Aguardando autenticação administrativa…</div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

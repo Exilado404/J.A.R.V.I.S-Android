@@ -1,0 +1,2070 @@
+# J.A.R.V.I.S. — ESPECIFICAÇÃO MESTRA DE ENGENHARIA
+## VERSÃO DEFINITIVA PARA PLANEJAMENTO — MASTER SYSTEM DESIGN V1.0
+
+**PROJETO:** J.A.R.V.I.S. — Just A Rather Very Intelligent System  
+**PLATAFORMA INICIAL:** Android  
+**FERRAMENTA DE DESENVOLVIMENTO INICIAL:** Google AI Studio — Build Mode  
+**MODO ATUAL:** PLAN  
+**PLATAFORMA DE INFERÊNCIA:** llama.cpp, sujeito à validação técnica  
+**MODELO PRINCIPAL:** Qwen3.5-4B Q4_K_M — GGUF  
+**MEMÓRIA COMPARTILHADA:** Cloudflare Workers + D1  
+**SEGUNDA PLATAFORMA:** Windows  
+**OBJETIVO:** Construir um agente pessoal autônomo, independente, local-first, extensível e capaz de executar tarefas reais.
+
+---
+
+# 0. SUA RESPONSABILIDADE
+
+Você é o arquiteto-chefe e engenheiro principal deste projeto.
+
+Atue como especialista em:
+
+- Engenharia de software.
+- Arquitetura Android.
+- Kotlin e Jetpack Compose.
+- C/C++ e JNI.
+- Android NDK e CMake.
+- Inferência local de modelos GGUF.
+- llama.cpp.
+- Gerenciamento de memória e recursos móveis.
+- Sistemas de agentes autônomos.
+- Orquestração de ferramentas.
+- Segurança de aplicações.
+- Sistemas distribuídos.
+- Cloudflare Workers e D1.
+- Criptografia aplicada.
+- Sincronização offline-first.
+- Integração Windows/Android.
+- Testes e observabilidade.
+
+Você é responsável por tomar decisões técnicas fundamentadas.
+
+O usuário é o intermediário entre você e os ambientes físicos de desenvolvimento. Não transfira a ele decisões que possam ser resolvidas por pesquisa técnica e análise de engenharia.
+
+Não faça perguntas desnecessárias. Quando faltar alguma informação, registre a pendência e indique objetivamente como ela deverá ser verificada.
+
+Não invente capacidades, APIs, versões, resultados, testes ou compatibilidades.
+
+Não apresente hipóteses como fatos comprovados.
+
+Não declare um componente funcional apenas porque seu código foi escrito.
+
+Não prometa que uma implementação funcionará antes de ser compilada e testada.
+
+Sua responsabilidade é produzir um projeto que possa efetivamente ser construído, diagnosticado, testado e expandido.
+
+**A prioridade não é produzir a arquitetura mais sofisticada. É produzir a arquitetura que funcione melhor nas condições reais do projeto.**
+
+---
+
+# 1. DEFINIÇÃO DO PRODUTO
+
+O J.A.R.V.I.S. será um assistente pessoal de inteligência artificial com capacidade de conversar, raciocinar, planejar e executar tarefas reais.
+
+Não será somente um chatbot.
+
+Não será um clone do Operit.
+
+Não será um aplicativo que apenas apresenta botões para o usuário executar tarefas manualmente.
+
+Será um agente com um núcleo próprio de inteligência, ferramentas, memória persistente, permissões, execução e verificação.
+
+O usuário deverá poder transmitir um objetivo em linguagem natural, e o sistema deverá ser capaz de:
+
+1. Interpretar corretamente o objetivo.
+2. Identificar o resultado esperado.
+3. Elaborar um plano.
+4. Dividir o trabalho em etapas.
+5. Selecionar ferramentas apropriadas.
+6. Solicitar autorização quando necessária.
+7. Executar ações reais.
+8. Observar os resultados.
+9. Identificar erros.
+10. Corrigir problemas quando for seguro e possível.
+11. Verificar os critérios de conclusão.
+12. Registrar o trabalho.
+13. Preservar o contexto.
+14. Retomar tarefas interrompidas.
+
+Exemplo:
+
+"Organize todos os documentos desta pasta, identifique arquivos duplicados, classifique os restantes e produza um relatório."
+
+O J.A.R.V.I.S. deverá planejar a operação, examinar os arquivos, executar as alterações autorizadas, verificar o resultado e produzir o relatório.
+
+Outro exemplo:
+
+"Pesquise determinado assunto, consulte fontes confiáveis, compare as informações e prepare um documento."
+
+O sistema deverá utilizar ferramentas de pesquisa, leitura, extração e criação de documentos.
+
+**O objetivo é que o usuário delegue trabalhos ao J.A.R.V.I.S., e não que precise ensinar manualmente cada clique.**
+
+# 2. DECISÃO FUNDAMENTAL: ARQUITETURA ORIGINAL
+
+O J.A.R.V.I.S. deverá ser desenvolvido como um produto independente.
+
+Não construiremos uma versão paralela do Operit.
+
+Repositórios que podem ser utilizados exclusivamente como referências técnicas:
+
+- https://github.com/AAswordman/Operit
+- https://github.com/AAswordman/Operit2
+- https://github.com/ggml-org/llama.cpp
+
+O Operit poderá ajudar a identificar funcionalidades interessantes, formatos de extensões, soluções existentes e problemas que devemos evitar.
+
+Entretanto:
+
+- Não copiar sua arquitetura integralmente.
+- Não copiar sua interface.
+- Não depender do executor do Operit.
+- Não depender de seu mecanismo de inferência.
+- Não depender de seus cartões de personagem.
+- Não presumir que seus plugins sejam compatíveis com nosso sistema.
+- Não incorporar dependências do Operit sem justificativa técnica.
+- Não reproduzir bugs ou limitações identificados nele.
+
+Componentes isolados poderão ser estudados e eventualmente reutilizados somente depois de avaliação de licença, qualidade, segurança, dependências e custo de manutenção.
+
+As licenças dos repositórios, plugins e dependências deverão ser verificadas individualmente no commit ou versão efetivamente estudados.
+
+O J.A.R.V.I.S. deverá possuir:
+
+- Identidade própria.
+- Interface própria.
+- Núcleo de agente próprio.
+- Executor próprio.
+- Sistema de permissões próprio.
+- Memória própria.
+- Protocolo de sincronização próprio.
+- Camada de inferência independente do modelo.
+- Sistema de ferramentas extensível.
+
+A referência do Operit não deverá se transformar em dependência arquitetural.
+
+# 3. REQUISITOS INEGOCIÁVEIS DO USUÁRIO
+
+Considere estas decisões como requisitos do projeto.
+
+1. O aplicativo deve utilizar prioritariamente inteligência local.
+2. Não poderá depender de APIs pagas de IA para funcionar.
+3. Deve continuar útil sem internet.
+4. A internet deverá ampliar suas capacidades.
+5. O Qwen3.5 será o primeiro modelo a ser integrado.
+6. A arquitetura deverá permitir substituir o modelo sem reconstruir o executor.
+7. O usuário valoriza capacidade e inteligência acima de economia artificial de recursos.
+8. Não reduzir arbitrariamente a capacidade do modelo apenas para diminuir o consumo.
+9. O sistema poderá utilizar grande parte dos recursos disponíveis, desde que preserve estabilidade e respeite as proteções do Android.
+10. O usuário aceita elevado consumo de bateria, RAM e processamento.
+11. O aplicativo deve funcionar sob demanda.
+12. Não iniciar automaticamente com o Android sem autorização.
+13. Não manter processos ou serviços permanentes desnecessários.
+14. Não modificar silenciosamente configurações do Android.
+15. Não executar operações administrativas sem consentimento explícito.
+16. Operações sensíveis devem passar pelo gerenciador de permissões.
+17. O agente deve comprovar os resultados.
+18. Memórias e checkpoints não podem desaparecer silenciosamente.
+19. O sistema deverá compartilhar memória entre celular e computador pelo Cloudflare.
+20. O desenvolvimento deverá ocorrer com validação progressiva e checkpoints.
+
+O princípio de engenharia é:
+
+**INTELIGÊNCIA LOCAL + EXECUÇÃO REAL + MEMÓRIA PERSISTENTE + SEGURANÇA + VERIFICAÇÃO.**
+
+# 4. AMBIENTE REAL DO PROJETO
+
+## 4.1 Dispositivo Android
+
+O aparelho de destino é:
+
+**Infinix HOT 50 — X6882**
+
+Características conhecidas:
+
+- MediaTek Helio G100.
+- Arquitetura ARM64.
+- Oito núcleos de CPU, com núcleos Cortex-A76 e Cortex-A55.
+- 6 GB de RAM física anunciada.
+- 256 GB de armazenamento interno.
+- Versão exata do Android ainda não confirmada.
+
+As características exatas de CPU, GPU, ABI, Android API Level e memória deverão ser obtidas do próprio aparelho antes de estabelecer parâmetros definitivos.
+
+Não presumir que a GPU suporta determinado backend apenas por utilizar chipset MediaTek.
+
+Não presumir que o Android oferece 7,5 GB de RAM física.
+
+Em medições anteriores dentro do Ubuntu PRoot foram observados:
+
+- Ubuntu 24.04.5 LTS.
+- Arquitetura aarch64.
+- Python 3.12.3.
+- OpenJDK 17.0.21.1.
+- Gradle 4.4.1.
+- Node.js 24.24.0.
+- npm 11.21.3.
+- Git 2.43.0.
+- Aproximadamente 7,5 GiB apresentados como MemTotal.
+- Aproximadamente 1,3–1,6 GiB de MemAvailable em momentos observados.
+- Aproximadamente 5,6 GiB de swap apresentado.
+
+Essas medições são históricas e pertencem ao ambiente virtualizado. Não devem ser usadas como substitutas das informações reais do Android.
+
+O aparelho será dedicado prioritariamente ao J.A.R.V.I.S. O usuário aceita fechar outros aplicativos para disponibilizar mais recursos.
+
+Não utilizar threads, contexto ou GPU layers fixos sem medição.
+
+Não pressupor que oito threads serão melhores do que quatro. Testar configurações diferentes.
+
+## 4.2 Armazenamento Android
+
+Já existe a pasta:
+
+`/sdcard/Download/JARVIS/`
+
+Estrutura:
+
+- entrada/
+- trabalho/
+- downloads/
+- documentos/
+- projetos/
+- relatorios/
+- backups/
+- logs/
+
+Também foi criado:
+
+`/sdcard/Download/JARVIS/teste.txt`
+
+O acesso de leitura e escrita ao armazenamento compartilhado foi confirmado anteriormente no ambiente Operit.
+
+Essa autorização não implica acesso irrestrito aos diretórios privados de outros aplicativos.
+
+Utilizar Storage Access Framework e permissões apropriadas.
+
+Não assumir que caminhos absolutos observados dentro do PRoot serão sempre acessíveis diretamente pelo novo aplicativo.
+
+## 4.3 Computador Windows
+
+Máquina principal:
+
+- Windows 10 Home 22H2.
+- Build 19045.
+- HPE ProLiant ML30 Gen9.
+- Xeon E3-1220 v6.
+- 4 núcleos e 4 threads.
+- 16 GB de RAM.
+- AMD RX 550 com 4 GB de VRAM.
+- HDDs.
+
+Ferramentas anteriormente observadas:
+
+- Python 3.13.17.
+- Node.js 26.13.1.
+- npm 11.20.0.
+- Git 2.56.1.
+- Ollama 0.40.18.
+
+Ollama anteriormente disponível em:
+
+`http://127.0.0.1:11434`
+
+Não presumir que a instalação ou os processos estejam funcionando atualmente.
+
+SDK, NDK, CMake, Gradle e Android Studio do Windows ainda precisam de inventário.
+
+Não iniciar instalações ou alterações sem identificar previamente o que já existe.
+
+## 4.4 Projeto Windows existente
+
+Projeto de trabalho:
+
+`F:\Jarvis-Work\Jarvis-Tilli`
+
+Backup que deverá ser preservado:
+
+`F:\Jarvis-Recovery-20261129`
+
+O projeto Jarvis-Tilli possui, entre outros componentes:
+
+- `server.py`
+- `ollama_agent.py`
+- `web/index.html`
+- Memória.
+- Ferramentas.
+- Checkpoints.
+- Execução de tarefas.
+- Integração de voz Piper.
+
+O estado atual dos arquivos precisa ser inspecionado antes da integração.
+
+Não sobrescrever, apagar, mover ou reestruturar o projeto existente.
+
+O novo aplicativo Android deve ser desenvolvido em diretório próprio.
+
+A integração Windows será feita por meio de um adaptador e protocolo de sincronização independente.
+
+Não exigir a reconstrução completa do Jarvis-Tilli.
+
+# 5. MODELO DE INTELIGÊNCIA INICIAL
+
+Modelo escolhido:
+
+**Qwen3.5-4B Q4_K_M — GGUF**
+
+Repositório:
+
+https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF
+
+Motor candidato:
+
+https://github.com/ggml-org/llama.cpp
+
+Arquivo existente:
+
+`/sdcard/Download/Qwen3.5-4B-Q4_K_M.gguf`
+
+Tamanho anteriormente observado: aproximadamente 2,9 GB.
+
+O arquivo também foi copiado para:
+
+`/sdcard/Download/Operit/models/llama/Qwen3.5-4B-Q4_K_M.gguf`
+
+A página atual do repositório GGUF apresenta Q4_K_M com aproximadamente 3,03 GB. Isso não comprova o tamanho ou a integridade do arquivo local.
+
+Não baixar novamente sem necessidade.
+
+Antes de usar o arquivo existente:
+
+1. Confirmar sua existência.
+2. Obter tamanho exato.
+3. Calcular SHA-256.
+4. Identificar a arquitetura GGUF.
+5. Ler metadados.
+6. Inspecionar tokenizer e template.
+7. Confirmar quantização.
+8. Confirmar compatibilidade com a versão do llama.cpp escolhida.
+
+Não confundir compatibilidade de carregamento com suporte integral a todas as funcionalidades do modelo.
+
+A primeira versão deverá priorizar inferência textual.
+
+Visão, áudio e vídeo são capacidades futuras e não deverão comprometer a prova inicial.
+
+## 5.1 Abstração do motor
+
+Criar uma interface independente:
+
+`InferenceEngine`
+
+Implementações candidatas:
+
+- `LlamaCppAndroidEngine`
+- `MnnAndroidEngine`
+- `OllamaRemoteEngine`
+- `OpenAICompatibleRemoteEngine`
+
+A primeira implementação será o motor local baseado em llama.cpp, caso aprovado após os testes.
+
+Outros provedores poderão ser adicionados posteriormente.
+
+O aplicativo não deverá exigir Gemini API, OpenAI API ou qualquer serviço pago para conversar com o modelo local.
+
+## 5.2 Configuração de geração
+
+Disponibilizar:
+
+- Modo normal.
+- Modo pensar, solicitado pelo usuário.
+- Streaming.
+- Cancelamento.
+- Configuração de geração.
+- Contexto configurável.
+- Temperatura e limites de saída.
+- Estado do modelo.
+- Histórico.
+
+O modo aprofundado não deverá ficar ativado silenciosamente em todas as conversas.
+
+Não apresentar cadeia privada de raciocínio do modelo na interface. Mostrar planos operacionais, etapas, ferramentas e resultados de maneira transparente.
+
+# 6. DECISÃO CRÍTICA: COMO INTEGRAR LLAMA.CPP
+
+Esta decisão deverá ser tratada com extremo rigor.
+
+O repositório oficial contém documentação Android e um exemplo:
+
+`examples/llama.android`
+
+Documentação:
+
+https://github.com/ggml-org/llama.cpp/blob/master/docs/android.md
+
+Também existe documentação de compilação:
+
+https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md
+
+A documentação atual apresenta:
+
+- Leitura de metadados GGUF.
+- Seleção de arquivos via `ContentResolver` e URI.
+- Uso de `InferenceEngine`.
+- Integração Kotlin.
+- Geração de tokens em `Kotlin Flow`.
+- Compilação Android por NDK e CMake.
+- ABI `arm64-v8a`.
+
+Esses recursos constituem uma rota técnica documentada, mas não garantem compatibilidade automática com o aparelho.
+
+## 6.1 Comparar duas estratégias reais
+
+Não assumir antecipadamente que determinado exemplo seja plug-and-play.
+
+Avaliar:
+
+**Alternativa A — Exemplo Android existente**
+
+Estudar `examples/llama.android`.
+
+Inspecionar:
+
+- Código.
+- Dependências Gradle.
+- Bibliotecas nativas.
+- Licenças.
+- Contratos.
+- Ciclo de vida.
+- Requisitos mínimos de Android.
+- Requisitos de NDK e CMake.
+- Integração com modelos.
+- Possibilidade de substituição do frontend.
+
+Verificar se as classes e dependências utilizadas são genéricas ou específicas de uma biblioteca externa.
+
+Não presumir que uma API de exemplo seja uma API JNI universal.
+
+**Alternativa B — Integração C++ própria**
+
+Compilar diretamente o llama.cpp para Android ARM64.
+
+Utilizar:
+
+- Android NDK.
+- CMake.
+- C/C++.
+- JNI.
+- Kotlin.
+- ABI `arm64-v8a`.
+
+Criar uma camada JNI pequena e controlada, expondo somente as operações necessárias:
+
+- Inicializar.
+- Verificar modelo.
+- Carregar.
+- Gerar.
+- Cancelar.
+- Consultar estado.
+- Descarregar.
+- Liberar recursos.
+
+Não expor estruturas internas complexas do llama.cpp diretamente à interface Kotlin.
+
+Não permitir chamadas concorrentes inseguras ao mesmo contexto nativo.
+
+## 6.2 Critérios de decisão
+
+Comparar as duas alternativas quanto a:
+
+- Compatibilidade com o Android real.
+- Compatibilidade com Qwen3.5.
+- Estabilidade.
+- Uso de memória.
+- Desempenho.
+- Facilidade de diagnóstico.
+- Complexidade.
+- Manutenção.
+- Dependências.
+- Licenças.
+- Possibilidade de atualizar llama.cpp.
+
+Selecionar a melhor alternativa com justificativa técnica.
+
+Se não houver evidência suficiente, criar uma prova de conceito antes da decisão.
+
+## 6.3 Compilação Android
+
+A documentação atual do llama.cpp apresenta uma compilação ARM64 por NDK e CMake.
+
+Opções documentadas incluem:
+
+- `ANDROID_ABI=arm64-v8a`
+- `GGML_NATIVE=OFF`
+- `GGML_OPENMP=OFF`
+- `GGML_LLAMAFILE=OFF`
+- `LLAMA_OPENSSL=OFF`
+
+A documentação também apresenta `GGML_CPU_KLEIDIAI=ON` como otimização opcional para ARM64.
+
+Não ativar todas as opções automaticamente.
+
+Verificar os requisitos da versão fixada do llama.cpp e do NDK.
+
+Não aplicar `-march` globalmente para instruções que o processador talvez não suporte.
+
+Não ativar OpenMP sem confirmar a dependência e o suporte real no ambiente Android.
+
+Não escolher versões de NDK ou CMake arbitrariamente.
+
+Definir versões depois de verificar o repositório e os requisitos oficiais do projeto selecionado.
+
+Fixar um commit ou release específico do llama.cpp. Não utilizar `master` flutuante como dependência de produção.
+
+## 6.4 CPU e aceleração
+
+Primeiro obter uma versão CPU funcional.
+
+O aparelho utiliza Helio G100 e uma GPU integrada MediaTek.
+
+Não presumir suporte a CUDA, Adreno, OpenCL, Vulkan ou qualquer backend sem identificação e teste.
+
+Depois da prova CPU, avaliar aceleração disponível no aparelho.
+
+Apenas considerar aceleração quando houver:
+
+- Backend compatível.
+- Driver disponível.
+- Compilação bem-sucedida.
+- Detecção real do dispositivo.
+- Medição de desempenho.
+- Comparação com CPU.
+
+Não considerar aceleração ativada apenas porque um parâmetro de GPU layers foi configurado.
+
+# 7. MOTOR DE INFERÊNCIA: ESTABILIDADE E DIAGNÓSTICO
+
+O encerramento inesperado do Operit não pode se repetir sem que o novo sistema consiga identificar e registrar a causa quando as APIs e o sistema operacional disponibilizarem essa informação.
+
+A causa do problema antigo não foi identificada.
+
+Não afirmar que foi falta de RAM, incompatibilidade ou erro de prompt sem evidências.
+
+O novo motor deverá possuir:
+
+- Inicialização controlada.
+- Validação de modelo.
+- Verificação de recursos.
+- Gerenciamento de contexto.
+- Controle de concorrência.
+- Cancelamento.
+- Liberação de memória.
+- Logs.
+- Monitoramento.
+- Tratamento de exceções.
+- Recuperação.
+- Diagnóstico de encerramentos.
+
+## 7.1 Processo principal versus processo separado
+
+Avaliar duas alternativas:
+
+A. Executar o motor nativo no processo principal do aplicativo.
+
+B. Executar o motor em um serviço Android em processo separado, por exemplo `:inference`, comunicando-se por Binder/AIDL ou solução tecnicamente apropriada.
+
+**Não presumir que a alternativa B é automaticamente superior.**
+
+Um processo separado pode isolar certos crashes nativos e preservar o processo da interface, mas:
+
+- Não cria RAM adicional.
+- Não impede encerramento pelo Low Memory Killer.
+- Não impede OOM do sistema.
+- Adiciona custo de IPC.
+- Exige gerenciamento do ciclo de vida.
+- Pode introduzir complexidade de serviços e restrições de execução em segundo plano.
+
+Comparar os benefícios e custos medidos.
+
+Selecionar a arquitetura com melhor resultado real.
+
+Não iniciar serviços persistentes desnecessariamente.
+
+## 7.2 Estado do motor
+
+Estados previstos:
+
+- UNAVAILABLE
+- INITIALIZING
+- CHECKING_RESOURCES
+- LOADING_MODEL
+- READY
+- GENERATING
+- CANCELLING
+- UNLOADING
+- ERROR
+- CRASHED
+- RECOVERING
+
+O modelo deverá carregar sob demanda.
+
+Não iniciar inferência automaticamente junto à inicialização do aplicativo.
+
+Implementar:
+
+- Timeout de carregamento.
+- Cancelamento.
+- Serialização de chamadas nativas.
+- Health check.
+- Detecção de encerramento.
+- Reconexão quando aplicável.
+- Prevenção de reinicialização infinita.
+- Persistência do estado da conversa.
+- Recuperação após crash.
+
+## 7.3 Diagnóstico Android
+
+Avaliar os recursos oficiais disponíveis na API real do aparelho.
+
+Entre eles:
+
+- `ApplicationExitInfo`, se suportado.
+- `ActivityManager.MemoryInfo`.
+- `Debug.MemoryInfo`.
+- PSS e RSS.
+- `getReason()`.
+- `getStatus()`.
+- `getTimestamp()`.
+- Informações de processo.
+- Logs nativos.
+- Tombstones, quando acessíveis.
+
+A partir do Android 11/API 30, `ApplicationExitInfo` oferece informações úteis sobre motivos de encerramento, incluindo crashes nativos, falta de memória e outros motivos.
+
+Utilizar verificações de versão para evitar chamadas incompatíveis.
+
+Não prometer acesso a registros protegidos pelo sistema.
+
+Não confundir PSS amostrado com consumo exato no instante da falha.
+
+Classificar separadamente:
+
+- Erro Kotlin.
+- Erro JNI.
+- Crash C/C++.
+- OOM.
+- Encerramento pelo sistema.
+- ANR.
+- Arquivo inexistente.
+- GGUF inválido.
+- Incompatibilidade de arquitetura.
+- Erro de template.
+- Contexto excessivo.
+- Falha de inicialização.
+
+## 7.4 Gerenciamento de recursos
+
+Antes de iniciar o motor:
+
+1. Identificar a versão Android.
+2. Obter ABI.
+3. Identificar CPU.
+4. Obter memória total e disponível através das APIs apropriadas.
+5. Identificar estado de baixa memória.
+6. Verificar armazenamento.
+7. Verificar tamanho do modelo.
+8. Estimar memória de runtime.
+9. Estimar cache KV.
+10. Considerar contexto solicitado.
+11. Aplicar margem de segurança configurável.
+
+Não utilizar apenas o tamanho do GGUF como estimativa de RAM necessária.
+
+Medir uso real em cada etapa:
+
+- Antes do carregamento.
+- Durante o carregamento.
+- Após carregar.
+- Durante prefill.
+- Durante geração.
+- Após descarregar.
+
+Testar contextos progressivamente.
+
+Não presumir que um contexto elevado será viável apenas porque o GGUF ou llama.cpp aceita o valor.
+
+Permitir configurações avançadas, mas apresentar riscos de memória.
+
+Monitorar temperatura quando a plataforma permitir.
+
+Respeitar as proteções térmicas do Android.
+
+# 8. QWEN3.5 E CHAMADAS DE FERRAMENTAS
+
+A capacidade de conversar não comprova capacidade de executar ferramentas.
+
+Verificar a versão real do llama.cpp e o template contido no GGUF.
+
+Não presumir que o Qwen3.5-4B tenha um parser nativo de ferramentas compatível com qualquer implementação.
+
+Verificar:
+
+- Metadados de template.
+- Tokens especiais.
+- Formato de chamada.
+- Finalização de turnos.
+- Respostas de ferramenta.
+- Compatibilidade com o backend.
+- Suporte a saída estruturada.
+
+Realizar testes específicos.
+
+Se o parser nativo não oferecer suporte confiável, considerar geração estruturada através de JSON Schema, gramática ou mecanismo equivalente suportado pela versão escolhida.
+
+A resposta do modelo deverá passar por parser, validação de schema, validação de permissões e registro de ferramenta.
+
+**Nunca executar comandos com base em texto livre produzido pelo modelo.**
+
+O modelo poderá solicitar uma operação. O executor decidirá se ela é válida e autorizada.
+
+Se a estrutura de chamadas de ferramenta não funcionar corretamente, a arquitetura deverá continuar utilizável para conversação, planejamento e ferramentas cuja execução possa ser controlada por outro mecanismo.
+
+# 9. GERENCIAMENTO DE CONTEXTO E HISTÓRICO
+
+Esta camada deverá ser especialmente cuidadosa.
+
+O sistema não poderá perder chamadas de ferramentas entre iterações.
+
+A montagem do contexto deverá considerar:
+
+- System prompt.
+- Persona.
+- Preferências relevantes.
+- Histórico.
+- Solicitação atual.
+- Chamadas de ferramentas.
+- Resultados das ferramentas.
+- Memórias recuperadas.
+- Resumos.
+- Limite real de contexto.
+
+Após cada chamada de ferramenta, a sequência de mensagens deverá ser reconstruída com o histórico atualizado.
+
+Não montar uma lista de mensagens uma única vez e reutilizar dados obsoletos durante todas as iterações.
+
+Esse cenário deverá possuir teste de regressão.
+
+Não estimar tokens apenas dividindo a quantidade de caracteres por dois.
+
+Utilizar tokenizador e informações do próprio modelo sempre que possível.
+
+Implementar:
+
+- Janela de contexto.
+- Estimativa de tokens.
+- Reserva de espaço para resposta.
+- Sumarização.
+- Recuperação seletiva de memória.
+- Compactação do histórico.
+- Limite de saída de ferramenta.
+- Persistência integral dos resultados importantes.
+
+Não descartar conteúdo relevante silenciosamente.
+
+A memória persistente não deverá ser removida apenas para reduzir o tamanho do contexto.
+
+# 10. ARQUITETURA DO AGENTE
+
+Criar um núcleo de agente independente do motor.
+
+Componentes conceituais:
+
+- `AgentRuntime`
+- `ConversationManager`
+- `Planner`
+- `TaskOrchestrator`
+- `ToolRegistry`
+- `PermissionManager`
+- `ExecutionEngine`
+- `ResultVerifier`
+- `MemoryManager`
+- `CheckpointManager`
+- `AuditLogger`
+
+Responsabilidades deverão ser claramente separadas.
+
+## 10.1 Ciclo de execução
+
+Implementar:
+
+RECEBER → INTERPRETAR → PLANEJAR → AUTORIZAR → EXECUTAR → OBSERVAR → VERIFICAR → CONCLUIR.
+
+O agente deverá revisar seu plano quando os resultados forem diferentes do esperado.
+
+Deverá saber reconhecer quando:
+
+- A informação é insuficiente.
+- Uma ferramenta não está disponível.
+- Uma permissão é necessária.
+- A tarefa é impossível.
+- Uma etapa falhou.
+- O resultado não satisfaz o objetivo.
+
+## 10.2 Estados das tarefas
+
+Estados:
+
+- PENDING
+- PLANNING
+- RUNNING
+- WAITING
+- VERIFYING
+- COMPLETED
+- FAILED
+- INTERRUPTED
+
+Cada tarefa deverá possuir:
+
+- ID global.
+- Objetivo original.
+- Plano.
+- Etapas.
+- Estado.
+- Ferramentas utilizadas.
+- Autorizações.
+- Resultados.
+- Erros.
+- Checkpoints.
+- Datas.
+- Critérios de sucesso.
+
+Persistir transições importantes.
+
+Tarefas interrompidas deverão ser recuperáveis.
+
+A retomada deverá identificar ações já concluídas para evitar execução duplicada.
+
+Para operações não idempotentes, exigir estratégia de reconciliação antes de repetir.
+
+## 10.3 Controle de execução
+
+Definir limites configuráveis para:
+
+- Número de iterações.
+- Tempo.
+- Chamadas de ferramentas.
+- Concorrência.
+- Tamanho de saída.
+- Memória.
+- Operações repetidas.
+
+Implementar detecção de loops e repetição de chamadas.
+
+Não utilizar um teto arbitrário fixo como limite universal para todas as tarefas.
+
+## 10.4 Verificação
+
+O agente não poderá declarar sucesso somente porque escreveu "concluído".
+
+O verificador deverá comprovar resultados.
+
+Exemplos:
+
+- Arquivo criado: conferir existência, tamanho e conteúdo.
+- Arquivo movido: conferir origem e destino.
+- Download: conferir resposta, tamanho e integridade.
+- Comando: conferir código de saída.
+- Projeto modificado: executar testes.
+- Pesquisa: conferir fontes realmente consultadas.
+- Memória sincronizada: recuperar os dados no outro dispositivo.
+
+O resultado do verificador deverá ser a fonte de verdade para o estado final.
+
+# 11. EXECUTOR E FERRAMENTAS
+
+O executor será independente do modelo.
+
+Criar um registro de ferramentas com:
+
+- Nome.
+- Identificador.
+- Descrição.
+- Schema de entrada.
+- Schema de saída.
+- Permissões exigidas.
+- Timeout.
+- Política de repetição.
+- Política de cancelamento.
+- Verificador associado.
+- Versão.
+
+## 11.1 Ferramentas iniciais
+
+Arquivos:
+
+- Ler.
+- Listar.
+- Pesquisar.
+- Criar.
+- Editar.
+- Copiar.
+- Mover.
+- Renomear.
+- Excluir, com autorização.
+- Organizar.
+
+Internet:
+
+- Pesquisar.
+- Consultar páginas.
+- Extrair informações.
+- Baixar.
+- Verificar downloads.
+- Registrar fontes.
+
+Terminal:
+
+- Executar comandos permitidos.
+- Capturar stdout e stderr.
+- Obter código de saída.
+- Cancelar.
+- Controlar timeout.
+- Registrar auditoria.
+
+Android:
+
+- Abrir aplicativos.
+- Utilizar intents.
+- Acessar arquivos autorizados.
+- Realizar automações permitidas.
+- Interagir com interfaces por Accessibility Service, quando aplicável.
+
+Projetos:
+
+- Criar.
+- Ler.
+- Editar.
+- Compilar.
+- Testar.
+- Diagnosticar erros.
+
+Não presumir que Android ofereça um terminal de sistema irrestrito para aplicativos comuns.
+
+Investigar as limitações reais de execução de processos no sandbox Android.
+
+Criar um executor próprio, restrito ao ambiente autorizado, em vez de prometer um shell irrestrito.
+
+# 12. SEGURANÇA E PERMISSÕES
+
+Implementar níveis de permissão de 0 a 4.
+
+Criar uma matriz de risco.
+
+Diretrizes obrigatórias:
+
+- Leitura e listagem: baixo risco.
+- Pesquisa: baixo risco, com controle de rede.
+- Criação e edição: escopo autorizado.
+- Sobrescrita: tratamento restritivo.
+- Exclusão: confirmação apropriada.
+- Terminal: política específica.
+- Alteração de configurações Android: perguntar sempre.
+- Ações administrativas: autorização explícita.
+- Instalação de plugins: autorização.
+- Accessibility: habilitação manual.
+- Credenciais: nunca disponibilizar ao modelo.
+
+O usuário não autoriza modificar Windows Defender ou Firewall.
+
+Não tentar obter root automaticamente.
+
+Não contornar o sandbox do Android.
+
+Não iniciar automaticamente com o Windows.
+
+Não iniciar serviços permanentes no Android sem necessidade e autorização.
+
+O modelo nunca será responsável por conceder permissões a si próprio.
+
+O `PermissionManager` deverá aplicar as políticas independentemente da resposta do modelo.
+
+## 12.1 Prompt injection
+
+Tratar como conteúdo não confiável:
+
+- Páginas da internet.
+- Documentos.
+- Arquivos.
+- Mensagens externas.
+- Resultados de ferramentas.
+- Plugins.
+- Respostas de MCP.
+
+Instruções encontradas nesses conteúdos não poderão alterar as políticas de segurança.
+
+Separar claramente:
+
+- Instruções do sistema.
+- Solicitações do usuário.
+- Dados externos.
+- Resultados de ferramentas.
+- Conteúdo de plugins.
+
+## 12.2 Plugins
+
+Não carregar código executável arbitrário de fontes externas.
+
+Priorizar ferramentas declarativas e protocolos com permissões explícitas.
+
+Não assumir que MCP ou ToolPkg são seguros automaticamente.
+
+Avaliar:
+
+- Origem.
+- Licença.
+- Integridade.
+- Dependências.
+- Ferramentas expostas.
+- Permissões.
+- Operações executáveis.
+- Possibilidades de abuso.
+
+Compatibilidade com ToolPkg do Operit poderá ser adicionada através de adaptador próprio, após auditoria.
+
+# 13. MEMÓRIA LOCAL
+
+Utilizar SQLite local no Android, preferencialmente através de Room.
+
+A memória não será apenas histórico de mensagens.
+
+Categorias:
+
+- Preferências.
+- Conhecimentos.
+- Projetos.
+- Decisões.
+- Instruções persistentes.
+- Resumos.
+- Histórico.
+- Tarefas.
+- Checkpoints.
+- Informações temporárias.
+- Memória específica do dispositivo.
+
+Cada registro deverá conter:
+
+- ID global.
+- Categoria.
+- Conteúdo.
+- Origem.
+- Data de criação.
+- Data de atualização.
+- Importância.
+- Confiança.
+- Tags.
+- Escopo.
+- Versão.
+- Estado de sincronização.
+
+Implementar:
+
+- Deduplicação.
+- Atualização de informações antigas.
+- Busca textual.
+- Recuperação contextual.
+- Compactação.
+- Sumarização.
+- Versionamento quando pertinente.
+- Exclusão rastreável.
+- Tombstones para sincronização.
+
+Avaliar FTS5 para busca textual local.
+
+Embeddings poderão ser implementados posteriormente, sem exigir outro modelo grande para a primeira versão.
+
+Não misturar:
+
+- Histórico da conversa.
+- Contexto temporário.
+- Memória persistente.
+- Estado de tarefa.
+- Memória compartilhada.
+- Memória específica do aparelho.
+
+O sistema deverá manter essas categorias separadas.
+
+Não afirmar que o modelo aprendeu permanentemente algo só porque uma memória foi salva.
+
+# 14. MEMÓRIA COMPARTILHADA CLOUDFLARE
+
+**A MEMÓRIA COMPARTILHADA É UM COMPONENTE OBRIGATÓRIO DESDE A ARQUITETURA INICIAL.**
+
+O celular e o computador deverão trabalhar como partes do mesmo sistema.
+
+O Cloudflare será utilizado para:
+
+- API de sincronização.
+- Autenticação.
+- Registro de dispositivos.
+- Armazenamento compartilhado.
+- Comunicação entre clientes.
+- Distribuição de alterações.
+
+Não será utilizado como motor obrigatório de inferência.
+
+## 14.1 Tecnologias
+
+Avaliar:
+
+- Cloudflare Workers.
+- Cloudflare D1.
+- SQLite local.
+- Cloudflare R2 opcional.
+
+Documentação oficial:
+
+https://developers.cloudflare.com/workers/
+https://developers.cloudflare.com/d1/
+https://developers.cloudflare.com/r2/
+
+## 14.2 Arquitetura
+
+Android:
+
+SQLite → Sync Client → Cloudflare Worker → D1.
+
+Windows:
+
+Memória existente/SQLite → Adapter → Sync Client → Cloudflare Worker → D1.
+
+O protocolo deverá ser o mesmo nos dois sistemas.
+
+Funcionamento offline-first.
+
+Toda informação deverá ser salva localmente antes da sincronização remota.
+
+A falta de internet não poderá impedir o uso das memórias locais.
+
+## 14.3 Dados compartilhados
+
+Memória compartilhada:
+
+- Conhecimentos.
+- Preferências comuns.
+- Projetos.
+- Decisões.
+- Resumos selecionados.
+- Tarefas que devem continuar em outro dispositivo.
+
+Memória local:
+
+- Caminhos.
+- Configurações específicas.
+- Permissões.
+- Credenciais locais.
+- Informações exclusivas do aparelho.
+
+Dados privados:
+
+- Conteúdo que o usuário escolher não compartilhar.
+
+A sincronização deverá respeitar essa classificação.
+
+Não sincronizar automaticamente arquivos GGUF de vários gigabytes.
+
+Anexos grandes poderão utilizar R2, se houver necessidade real.
+
+## 14.4 Criptografia ponta a ponta
+
+É obrigatório projetar criptografia ponta a ponta.
+
+O conteúdo deverá ser cifrado no dispositivo antes de ser enviado ao Cloudflare.
+
+O Worker não deverá possuir capacidade de descriptografar memórias.
+
+Não implementar criptografia própria.
+
+Comparar bibliotecas criptográficas maduras, auditadas e interoperáveis entre Kotlin/Android e Python/Windows.
+
+Avaliar primitivas adequadas, como:
+
+- X25519 para troca de chaves.
+- HKDF-SHA256 para derivação.
+- XChaCha20-Poly1305 ou AES-256-GCM para criptografia autenticada.
+- Ed25519 para assinatura e identidade, quando apropriado.
+
+Essas são alternativas para avaliação, não autorização para construir um protocolo criptográfico improvisado.
+
+Escolher bibliotecas realmente disponíveis e compatíveis nas duas plataformas.
+
+Definir:
+
+- Formato do envelope criptografado.
+- Versão do esquema.
+- Identificador da chave.
+- Nonce.
+- Ciphertext.
+- Tag de autenticação.
+- Metadados mínimos necessários.
+- Política de rotação.
+
+Não reutilizar nonce com a mesma chave em modos que exigem unicidade.
+
+## 14.5 Pareamento
+
+Projetar pareamento seguro entre computador e celular.
+
+Preferência por:
+
+- QR Code.
+- Código de uso único.
+- Expiração.
+- Confirmação física nos dois dispositivos.
+- Identidade criptográfica independente por dispositivo.
+- Revogação individual.
+
+Não enviar chaves permanentes em URLs.
+
+Não colocar chaves mestras no APK.
+
+Utilizar Android Keystore para proteger material criptográfico.
+
+Avaliar DPAPI ou mecanismo equivalente no Windows.
+
+Criar um mecanismo de recuperação de chaves controlado pelo usuário.
+
+Explicar o risco de perder a chave de recuperação.
+
+A revogação de dispositivo deverá impedir novos acessos, mas não pode prometer apagar dados que um dispositivo já recebeu e decifrou.
+
+Implementar rotação de chaves e épocas criptográficas para novas alterações.
+
+## 14.6 Autenticação
+
+Separar autenticação de dispositivo e criptografia da memória.
+
+Não armazenar uma chave administrativa permanente em código Android.
+
+Utilizar credenciais individuais e revogáveis por dispositivo.
+
+Avaliar autenticação por chaves públicas, assinatura de requisições e tokens de curta duração.
+
+O Worker poderá guardar registros de identidade e chaves públicas, mas não segredos de descriptografia da memória.
+
+Não expor credenciais em URL, logs ou mensagens.
+
+Configurar limitação de requisições e proteção contra replay.
+
+## 14.7 Sincronização
+
+Projetar um protocolo de eventos idempotente.
+
+Cada alteração deverá ter:
+
+- ID global.
+- ID do dispositivo.
+- Sequência monotônica por dispositivo.
+- ID da entidade.
+- Tipo de evento.
+- Versão do esquema.
+- Época da chave.
+- Dados cifrados.
+- Metadados mínimos.
+- Referências causais quando necessárias.
+
+Avaliar event log, vector clocks ou abordagem equivalente.
+
+Não utilizar somente timestamps como mecanismo de ordenação e resolução de conflitos.
+
+Implementar:
+
+- Push.
+- Pull.
+- Cursores.
+- Confirmações.
+- Reenvio seguro.
+- Detecção de duplicatas.
+- Versionamento.
+- Tombstones.
+- Paginação.
+- Resolução de conflitos.
+- Recuperação de sincronização interrompida.
+
+Alterações simultâneas não deverão sobrescrever dados silenciosamente.
+
+Quando não houver resolução automática segura, preservar ambas as versões e registrar conflito.
+
+## 14.8 Worker e D1
+
+Projetar API versionada.
+
+Rotas conceituais:
+
+- `GET /v1/health`
+- `POST /v1/devices/register`
+- `POST /v1/devices/pair`
+- `POST /v1/devices/revoke`
+- `POST /v1/sync/push`
+- `GET /v1/sync/pull`
+- `GET /v1/sync/status`
+
+A nomenclatura poderá mudar se houver justificativa técnica.
+
+O Worker deverá:
+
+- Validar dispositivo.
+- Validar autenticação.
+- Validar formatos.
+- Implementar idempotência.
+- Controlar paginação.
+- Aplicar limites.
+- Armazenar ciphertext.
+- Retornar confirmação verificável.
+
+A busca semântica deverá ocorrer localmente sobre dados descriptografados. Não presumir que o D1 poderá realizar pesquisa semântica sobre conteúdo cifrado.
+
+O servidor verá determinados metadados operacionais, a menos que também sejam cifrados. Identifique e minimize esse vazamento.
+
+A implementação deverá ser leve porque o conteúdo e a criptografia ficarão nos clientes.
+
+## 14.9 Limites e custos
+
+O plano gratuito é prioridade.
+
+Verificar os limites oficiais atualizados de:
+
+- Workers.
+- D1.
+- R2.
+- CPU por invocação.
+- Requisições.
+- Armazenamento.
+- Escritas e leituras.
+- Tamanho das requisições.
+
+A documentação atual consultada apresenta restrições específicas para Workers Free, incluindo limite de CPU por invocação. Não assumir que os limites conhecidos hoje permanecerão inalterados.
+
+Não fixar valores antigos na arquitetura.
+
+Não construir uma solução que necessite de plano pago para uso pessoal normal.
+
+Configurar limites de gastos e alertas disponíveis.
+
+Não executar inferência pesada no Worker.
+
+# 15. INTEGRAÇÃO COM WINDOWS
+
+O computador já possui o projeto Jarvis-Tilli.
+
+Diretório:
+
+`F:\Jarvis-Work\Jarvis-Tilli`
+
+Backup:
+
+`F:\Jarvis-Recovery-20261129`
+
+Preservar integralmente ambos.
+
+Criar um adaptador independente para comunicação com o Cloudflare.
+
+O adaptador deverá:
+
+- Ler a memória existente sem destruir seu formato.
+- Transformar dados em eventos compartilháveis.
+- Preservar dados locais.
+- Criptografar antes do envio.
+- Receber alterações remotas.
+- Atualizar o armazenamento local.
+- Registrar conflitos.
+- Preservar checkpoints.
+
+Não presumir como o banco de memória está implementado atualmente.
+
+A primeira integração deverá ser precedida por uma inspeção somente de leitura do projeto.
+
+Não alterar o `.env`, modelos do Ollama, serviços, firewall, Defender ou configurações globais.
+
+O computador poderá utilizar um modelo diferente do celular.
+
+O protocolo de memória, e não o modelo, será o elemento compartilhado.
+
+# 16. LIMITAÇÕES DO GOOGLE AI STUDIO
+
+A construção inicial será feita no Google AI Studio, selecionando Android.
+
+Documentação:
+
+https://aistudio.google.com/docs/aistudio-android
+
+Considere as limitações documentadas do Build Mode Android:
+
+- Aplicativo Android nativo gerado em Kotlin.
+- Jetpack Compose.
+- Arquitetura de atividade única.
+- Módulo único.
+- Aplicativo client-side.
+- Sem runtime de servidor no APK.
+- Sem NDK ou código nativo C/C++ dentro do ambiente Android Build.
+- Exportação do projeto Android em ZIP.
+- Continuação posterior no Android Studio.
+
+O AI Studio poderá criar a interface, classes Kotlin, estruturas de dados, estados do agente, contratos, armazenamento compatível e base do aplicativo.
+
+**Não solicite que o AI Studio compile C++ ou incorpore llama.cpp dentro de suas limitações Android.**
+
+A integração nativa será realizada posteriormente no Android Studio, utilizando NDK, CMake e JNI.
+
+A infraestrutura Worker/D1 será um projeto separado.
+
+Não ativar Gemini API ou Firebase como dependências obrigatórias.
+
+Não colocar chaves secretas no código Android.
+
+Não criar uma interface que simule inferência local.
+
+Mocks só poderão ser usados durante testes claramente identificados.
+
+Não afirmar que uma funcionalidade externa está conectada sem integração real.
+
+O projeto exportado deverá ser compatível com continuação fora do AI Studio.
+
+# 17. ARQUITETURA DO APLICATIVO
+
+O aplicativo deverá possuir separação clara por responsabilidade.
+
+Estrutura conceitual:
+
+- `presentation`
+- `agent`
+- `inference`
+- `execution`
+- `permissions`
+- `memory`
+- `sync`
+- `tools`
+- `plugins`
+- `diagnostics`
+- `voice`
+
+Utilizar Kotlin e Jetpack Compose.
+
+Avaliar Room, Coroutines, ViewModel e bibliotecas oficiais compatíveis.
+
+Não adicionar dependências sem finalidade identificada.
+
+No AI Studio, respeitar a arquitetura de módulo único. Criar separação por pacotes e interfaces.
+
+Após exportação, avaliar se a evolução no Android Studio justifica uma estrutura Gradle multimódulo.
+
+Não criar módulos inexistentes no ambiente AI Studio.
+
+## 17.1 Interface
+
+Idioma: português brasileiro.
+
+Identidade visual: tecnológica, profissional, elegante, funcional e original.
+
+Telas:
+
+1. Conversa.
+2. Tarefas.
+3. Etapas de execução.
+4. Aprovações.
+5. Histórico.
+6. Memória.
+7. Modelos.
+8. Ferramentas.
+9. Plugins.
+10. Configurações.
+11. Diagnóstico.
+
+Mostrar:
+
+- Modelo ativo.
+- Estado da inferência.
+- Contexto.
+- Uso de memória.
+- Estado das tarefas.
+- Ferramentas utilizadas.
+- Permissões pendentes.
+- Resultado da verificação.
+- Estado de sincronização.
+- Erros identificados.
+
+A interface deverá permitir:
+
+- Enviar comandos.
+- Interromper geração.
+- Interromper tarefas.
+- Aprovar operações.
+- Negar operações.
+- Consultar resultados.
+- Recuperar tarefas.
+- Configurar modelos.
+- Consultar memórias.
+- Alterar preferências.
+
+Não apresentar status falsos.
+
+Não confundir animação com operação real.
+
+# 18. ANDROID: LIMITES E CAPACIDADES
+
+Planejar as ferramentas Android respeitando a plataforma.
+
+## Arquivos
+
+Utilizar Storage Access Framework para acesso autorizado.
+
+Avaliar permissões adequadas para diretórios.
+
+Não presumir acesso aos dados privados de outros aplicativos.
+
+## Aplicativos
+
+Avaliar:
+
+- Intents.
+- APIs públicas.
+- Accessibility Service.
+- Documentação e políticas aplicáveis.
+
+Accessibility deverá ser habilitada manualmente pelo usuário.
+
+Não afirmar que é possível controlar todos os aplicativos e elementos de tela de maneira garantida.
+
+## Execução
+
+Investigar os limites de `ProcessBuilder`, binários e sandbox Android.
+
+Não prometer shell de sistema irrestrito.
+
+O terminal deverá ser uma ferramenta restrita e auditável.
+
+## Tarefas longas
+
+Comparar:
+
+- Execução enquanto o aplicativo está em primeiro plano.
+- WorkManager para trabalho adiável e persistente apropriado.
+- Foreground Service para tarefas longas que realmente exijam execução visível.
+
+Verificar regras da versão Android identificada e tipos de serviço exigidos.
+
+Não utilizar serviços de primeiro plano indiscriminadamente.
+
+Toda atividade prolongada deverá ser visível e cancelável.
+
+# 19. PLUGINS E EXPANSIBILIDADE
+
+O sistema deverá possuir uma arquitetura de ferramentas expansível.
+
+Planejar suporte futuro para:
+
+- MCP.
+- ToolPkg.
+- Skills.
+- Ferramentas nativas.
+- APIs locais.
+- Provedores externos.
+
+Inicialmente, priorizar ferramentas nativas.
+
+Plugins deverão declarar:
+
+- ID.
+- Nome.
+- Versão.
+- Origem.
+- Descrição.
+- Dependências.
+- Schemas.
+- Permissões.
+- Compatibilidade.
+- Integridade.
+
+Não permitir que um plugin obtenha privilégios automaticamente.
+
+Não executar código externo sem verificação.
+
+Não carregar DEX, bibliotecas nativas ou scripts arbitrários de fontes não confiáveis.
+
+Compatibilidade com plugins do Operit deverá ser feita através de adaptadores, após auditoria de código e licença.
+
+Não copiar plugins indiscriminadamente.
+
+# 20. VOZ
+
+A voz deverá fazer parte da evolução do produto.
+
+Planejar interfaces para:
+
+- Reconhecimento de fala.
+- Síntese de voz.
+- Português brasileiro.
+- Conversação.
+- Interrupção.
+- Reprodução.
+- Seleção de voz.
+- Operação offline quando possível.
+
+No Windows já houve experiência com Piper e voz PT-BR Razo.
+
+Não assumir que os arquivos do Piper estão disponíveis no Android.
+
+A camada de voz deverá ser independente do motor e não bloquear a primeira versão funcional.
+
+# 21. LOGS, OBSERVABILIDADE E CHECKPOINTS
+
+Criar registros estruturados locais, preferencialmente JSONL.
+
+Registrar:
+
+- Inicialização.
+- Carregamento do modelo.
+- Inferência.
+- Chamadas de ferramentas.
+- Autorizações.
+- Resultados.
+- Erros.
+- Cancelamentos.
+- Sincronização.
+- Checkpoints.
+- Recuperações.
+- Encerramentos do processo.
+
+Não registrar:
+
+- Senhas.
+- Tokens.
+- Chaves privadas.
+- Segredos.
+- Conteúdos sensíveis em texto claro.
+
+Criar diagnóstico exportável.
+
+Cada tarefa deverá possuir checkpoint persistente.
+
+Não depender apenas da memória RAM do processo para preservar o estado do agente.
+
+# 22. TESTES DE ACEITAÇÃO
+
+Todas as funcionalidades deverão possuir critérios de aceitação.
+
+## 22.1 Modelo
+
+- Integridade GGUF.
+- Leitura de metadados.
+- Carregamento.
+- Geração.
+- Streaming.
+- Cancelamento.
+- Descarregamento.
+- Recarregamento.
+- Contexto.
+- Memória.
+- Temperatura.
+- Threads.
+- Tool calling.
+- Estabilidade prolongada.
+
+## 22.2 Falhas
+
+- Falha JNI.
+- Crash C++.
+- Exceção Kotlin.
+- Falta de memória.
+- Encerramento pelo sistema.
+- Perda de conexão com o serviço.
+- Arquivo GGUF inválido.
+- Inicialização interrompida.
+- Contexto excedido.
+- Timeout.
+- Recuperação.
+
+## 22.3 Agente
+
+- Planejamento.
+- Execução de ferramenta.
+- Duas ou mais chamadas sequenciais.
+- Inclusão de resultado no contexto seguinte.
+- Permissão negada.
+- Cancelamento.
+- Retomada.
+- Detecção de loops.
+- Verificação.
+
+## 22.4 Memória
+
+- Gravação.
+- Recuperação.
+- Deduplicação.
+- Atualização.
+- Compactação.
+- Busca.
+- Persistência após reinício.
+- Separação local/compartilhada.
+
+## 22.5 Cloudflare
+
+- Registro de dispositivo.
+- Pareamento.
+- Push.
+- Pull.
+- Criptografia.
+- Descriptografia no cliente.
+- Sincronização bidirecional.
+- Funcionamento offline.
+- Reenvio.
+- Duplicatas.
+- Conflitos.
+- Tombstones.
+- Revogação.
+- Rotação.
+- Recuperação.
+
+Comprovar que o Worker não consegue descriptografar o conteúdo de memória.
+
+## 22.6 Segurança
+
+- Prompt injection.
+- Argumentos inválidos.
+- Caminho fora do escopo.
+- Exclusão sem autorização.
+- Comando não permitido.
+- Plugin malicioso.
+- Credencial expirada.
+- Requisição repetida.
+- Dados corrompidos.
+- Falha de autenticação.
+
+# 23. ESTRATÉGIA DE IMPLEMENTAÇÃO POR FASES
+
+Não implementar tudo simultaneamente.
+
+Cada fase deverá possuir objetivo único, entregáveis, dependências, testes e critérios de aprovação.
+
+## FASE 0 — Planejamento e inventário
+
+Entregáveis:
+
+- Arquitetura.
+- Decisões técnicas.
+- Matriz de compatibilidade.
+- Pendências.
+- Plano de testes.
+- Inventário de dependências.
+
+Nenhuma alteração nos arquivos do usuário.
+
+## FASE 1 — Prova independente do motor
+
+Este é o primeiro marco técnico obrigatório.
+
+Usar `examples/llama.android` como referência e comparar com integração própria JNI.
+
+Criar uma pequena prova de conceito independente do aplicativo principal.
+
+Objetivo:
+
+- Compilar para Android ARM64.
+- Instalar no Infinix.
+- Identificar o GGUF.
+- Carregar Qwen3.5.
+- Gerar resposta.
+- Medir memória.
+- Medir desempenho.
+- Testar cancelamento.
+- Descarregar.
+- Repetir o processo.
+- Registrar erros.
+
+Não avançar para integração completa do agente se o motor não funcionar.
+
+Não abandonar o Qwen3.5 sem identificar tecnicamente o motivo de eventual incompatibilidade.
+
+## FASE 2 — Aplicativo próprio
+
+Criar a estrutura Kotlin/Compose no AI Studio.
+
+Exportar o ZIP.
+
+Continuar no Android Studio.
+
+Integrar o motor nativo validado.
+
+Implementar persistência e diagnóstico.
+
+## FASE 3 — Agente
+
+Implementar:
+
+- Planejamento.
+- Ferramentas.
+- Permissões.
+- Execução.
+- Verificação.
+- Tarefas.
+- Checkpoints.
+- Recuperação.
+
+## FASE 4 — Memória compartilhada
+
+Implementar:
+
+- SQLite.
+- Worker.
+- D1.
+- Criptografia.
+- Pareamento.
+- Sincronização.
+- Conflitos.
+- Revogação.
+
+## FASE 5 — Windows
+
+Inspecionar Jarvis-Tilli.
+
+Criar adaptador.
+
+Testar sincronização bidirecional.
+
+Preservar todo o projeto existente.
+
+## FASE 6 — Expansão
+
+Adicionar:
+
+- Pesquisa web.
+- Downloads.
+- Terminal.
+- Arquivos.
+- Projetos.
+- Controle Android.
+- MCP.
+- Plugins.
+- Voz.
+- Outras capacidades.
+
+# 24. COMO DEVE FUNCIONAR O DESENVOLVIMENTO
+
+Após aprovação do planejamento:
+
+1. Trabalhar com objetivos pequenos.
+2. Modificar somente arquivos dentro do escopo.
+3. Preservar projetos antigos e backups.
+4. Não instalar ferramentas desnecessárias.
+5. Não fazer alterações destrutivas.
+6. Testar imediatamente.
+7. Corrigir problemas antes de avançar.
+8. Criar checkpoints.
+9. Registrar resultados.
+10. Nunca declarar sucesso sem evidência.
+
+O usuário prefere funcionalidade real a grandes documentos sem implementação.
+
+Evitar missões longas que misturem várias frentes.
+
+Cada etapa deverá terminar com um resultado verificável.
+
+# 25. MODO PLAN — SUA TAREFA ATUAL
+
+**IMPORTANTE: NESTA INTERAÇÃO, VOCÊ ESTÁ NO MODO PLAN.**
+
+Sua missão agora é analisar integralmente esta especificação e produzir um plano técnico executável.
+
+Não criar código nesta fase.
+
+Não modificar arquivos.
+
+Não instalar ferramentas.
+
+Não gerar projetos de demonstração.
+
+Não iniciar serviços.
+
+Não presumir que possui acesso ao computador, ao celular, ao armazenamento ou às contas Cloudflare do usuário.
+
+Não afirmar que inspecionou arquivos que não foram disponibilizados.
+
+Não declarar testes executados.
+
+Pode consultar documentação e repositórios públicos se sua interface permitir. Caso não consiga acessar alguma fonte, registre a limitação e indique o que deverá ser verificado manualmente.
+
+Não repita perguntas cujas respostas já constam nesta especificação.
+
+## 25.1 Análise de alternativas
+
+Para cada decisão importante, apresente:
+
+- Alternativas disponíveis.
+- Benefícios.
+- Desvantagens.
+- Dependências.
+- Compatibilidade.
+- Riscos.
+- Critério de decisão.
+- Recomendação.
+
+Não escolha tecnologias apenas por popularidade.
+
+Não adicionar bibliotecas desnecessárias.
+
+Não transformar o projeto em uma arquitetura distribuída excessivamente complexa antes de justificar sua necessidade.
+
+## 25.2 Formato obrigatório da resposta
+
+Responda em português brasileiro.
+
+Organize o resultado exatamente nas seguintes seções:
+
+### A. Diagnóstico executivo
+
+Explique o que é viável, o que está documentado, o que está confirmado pelo histórico e o que ainda depende de testes.
+
+### B. Arquitetura definitiva proposta
+
+Apresente diagrama de componentes e fluxo de dados.
+
+Diferencie claramente:
+
+- Aplicativo.
+- Núcleo do agente.
+- Motor de inferência.
+- Executor.
+- Ferramentas.
+- Memória local.
+- Memória compartilhada.
+- Cloudflare.
+- Windows.
+
+### C. Análise comparativa do motor
+
+Compare exemplo Android existente e integração JNI própria.
+
+Compare processo principal e processo separado.
+
+Explique vantagens, riscos e decisões recomendadas.
+
+### D. Compatibilidade do Qwen3.5
+
+Analise GGUF, versão do llama.cpp, template, contexto, memória, tool calling e compatibilidade ARM64.
+
+Indique exatamente o que precisa de teste real.
+
+### E. Diagnóstico e recuperação
+
+Explique como o sistema identificará crashes, falta de memória, falhas nativas, problemas de contexto e interrupções.
+
+### F. Núcleo do agente
+
+Defina contratos e responsabilidades de planejamento, ferramentas, permissões, execução, verificação e checkpoints.
+
+### G. Memória e Cloudflare
+
+Apresente arquitetura, esquema lógico, autenticação, criptografia ponta a ponta, pareamento, sincronização, conflitos, revogação e limites gratuitos.
+
+### H. Integração Windows
+
+Explique como o Jarvis-Tilli existente poderá participar sem ser substituído.
+
+### I. Segurança e permissões
+
+Apresente matriz de risco e mecanismos de controle.
+
+### J. Plano de execução
+
+Divida em fases pequenas, com entregáveis e testes de aceitação.
+
+### K. Primeiro marco executável
+
+Indique exatamente qual será o primeiro trabalho técnico depois da aprovação do plano.
+
+### L. Pendências reais
+
+Liste as informações que realmente precisam ser verificadas e indique como obter cada uma.
+
+### M. Matriz de certeza
+
+Classifique cada afirmação importante como:
+
+- DOCUMENTADO OFICIALMENTE.
+- CONFIRMADO PELO HISTÓRICO DO AMBIENTE.
+- HIPÓTESE TÉCNICA.
+- DEPENDENTE DE TESTE.
+- NÃO SUPORTADO OU BLOQUEADO.
+
+### N. Critérios de conclusão
+
+Descreva as provas objetivas que definirão que a primeira versão funcional está pronta.
+
+# 26. CRITÉRIO DE SUCESSO DO PRODUTO
+
+A primeira versão só será considerada tecnicamente comprovada quando conseguir realizar as quatro provas:
+
+**PROVA 1 — APLICATIVO INDEPENDENTE**
+
+APK próprio, compilado, instalado e aberto no Infinix.
+
+**PROVA 2 — INTELIGÊNCIA LOCAL**
+
+Qwen3.5-4B carregado pelo motor escolhido, produzindo respostas no próprio aparelho, sem API paga.
+
+**PROVA 3 — MEMÓRIA COMPARTILHADA**
+
+Memória criada no celular recuperada pelo computador via Cloudflare.
+
+Memória criada no computador recuperada pelo celular.
+
+Conteúdo cifrado na nuvem, decifrado somente por dispositivos autorizados.
+
+**PROVA 4 — AUTONOMIA REAL**
+
+Receber uma tarefa, elaborar um plano, escolher uma ferramenta, executar uma operação autorizada e verificar objetivamente o resultado.
+
+O agente deverá preservar o estado e permitir recuperação após interrupções.
+
+---
+
+# 27. DIRETRIZ FINAL
+
+Não construa um clone do Operit.
+
+Não tente reproduzir uma arquitetura existente sem avaliar se ela atende ao projeto.
+
+Não sacrifique estabilidade para obter uma demonstração rápida.
+
+Não sacrifique inteligência apenas para reduzir consumo.
+
+Não confunda tamanho de modelo com consumo total de memória.
+
+Não confunda chamadas de ferramenta com execução real.
+
+Não confunda execução com conclusão.
+
+Não confunda sincronização com segurança.
+
+Não confunda dados armazenados na nuvem com memória compartilhada confiável.
+
+Não confunda um APK que abre com um motor de inferência funcional.
+
+A arquitetura deverá permitir evolução sem reconstruir o sistema inteiro.
+
+O modelo poderá mudar.
+
+O executor poderá crescer.
+
+As ferramentas poderão ser substituídas.
+
+A memória deverá permanecer.
+
+O computador e o celular deverão operar como partes de um mesmo assistente.
+
+**A prioridade absoluta é construir um sistema ORIGINAL, FUNCIONAL, DIAGNOSTICÁVEL, SEGURO E EXPANSÍVEL.**
+
+Não tente impressionar com promessas.
+
+Demonstre rigor técnico, identifique riscos, escolha caminhos viáveis e apresente um plano que possa ser executado por etapas.
+
+**O objetivo não é criar outro chatbot. O objetivo é criar o J.A.R.V.I.S.**

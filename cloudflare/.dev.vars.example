@@ -1,0 +1,3 @@
+# Copie este arquivo para .dev.vars localmente (nunca versione .dev.vars)
+# Token administrativo para bootstrap de cofre e acesso ao painel web /admin
+JARVIS_ADMIN_TOKEN=defina-um-segredo-forte-aqui

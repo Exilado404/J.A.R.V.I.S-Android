@@ -1,0 +1,20 @@
+{
+  "name": "jarvis-cloudflare-sync",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "tsc && node --test dist/test/*.test.js",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "d1:migrate:local": "wrangler d1 migrations apply jarvis_sync_db --local",
+    "d1:migrate:remote": "wrangler d1 migrations apply jarvis_sync_db --remote"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250503.0",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.14.0"
+  }
+}
