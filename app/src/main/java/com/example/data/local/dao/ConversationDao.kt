@@ -1,9 +1,8 @@
 package com.example.data.local.dao
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Upsert
 import com.example.data.local.entity.ConversationEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -18,7 +17,7 @@ interface ConversationDao {
     @Query("SELECT COUNT(*) FROM conversations")
     suspend fun countAll(): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(conversation: ConversationEntity)
 
     @Query("UPDATE conversations SET title = :title, updatedAt = :updatedAt WHERE id = :id")

@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.local.entity.AppSettingsEntity
+import com.example.data.local.entity.LocalModelEntity
 import com.example.data.local.entity.SearchProviderType
 import com.example.data.local.entity.ThemePreference
 import java.util.Locale
@@ -57,6 +58,7 @@ private val TIMEOUT_OPTIONS = listOf(10_000L, 15_000L, 30_000L)
 @Composable
 fun SettingsScreen(
     settings: AppSettingsEntity,
+    activeModel: LocalModelEntity? = null,
     safAuthorizedCount: Int = 0,
     onApplyHelioPreset: () -> Unit = {},
     onSaveModelPath: (String) -> Unit,
@@ -85,7 +87,7 @@ fun SettingsScreen(
     ) {
         Text(text = "Configurações", style = MaterialTheme.typography.headlineMedium)
         Text(
-            text = "Preferências locais persistidas no SQLite/Room (v3)",
+            text = "Preferências locais persistidas no SQLite/Room (v4)",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -99,6 +101,14 @@ fun SettingsScreen(
         ) {
             item {
                 SettingsSectionCard(title = "Modelo Local (GGUF)", icon = Icons.Filled.FolderOpen) {
+                    if (activeModel != null) {
+                        Text(
+                            text = "Padrão ativo (local_models): ${activeModel.displayName} • ${activeModel.architecture} (${activeModel.quantizationLabel}) • SHA-256 ${activeModel.sha256.take(16)}… • ${activeModel.importState.labelPtBr}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.testTag("settings_active_model_summary"),
+                        )
+                    }
                     OutlinedTextField(
                         value = modelPathDraft,
                         onValueChange = { modelPathDraft = it },

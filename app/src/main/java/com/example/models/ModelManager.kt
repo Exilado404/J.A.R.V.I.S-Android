@@ -94,7 +94,14 @@ class ModelManager(
             } else {
                 SAFETY_MARGIN_BYTES
             }
-            val freeBytes = runCatching { StatFs(modelsDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+            val freeBytes = runCatching { StatFs(modelsDir.absolutePath).availableBytes }
+                .getOrElse { err ->
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "Não foi possível verificar o espaço disponível no armazenamento interno: ${err.message ?: err::class.java.simpleName}",
+                        ),
+                    )
+                }
             if (freeBytes < requiredFreeBytes) {
                 val neededMb = requiredFreeBytes / (1024L * 1024L)
                 val freeMb = freeBytes / (1024L * 1024L)
@@ -148,7 +155,24 @@ class ModelManager(
                 partFile.delete()
             }
 
-            val sha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val streamSha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val diskSha256Hex = computeFileSha256(finalFile)
+            if (diskSha256Hex != streamSha256Hex) {
+                finalFile.delete()
+                auditLogger.recordOperation(
+                    toolName = "model_import",
+                    riskLevel = "LEVEL_1_CONTROLLED_CREATE",
+                    decision = "ABORTED_INTEGRITY",
+                    targetSummary = meta.displayName,
+                    outcome = "SHA256_POST_SYNC_MISMATCH",
+                    verified = false,
+                    durationMs = System.currentTimeMillis() - startMs,
+                )
+                return@withContext Result.failure(
+                    IllegalStateException("Verificação SHA-256 em disco divergiu após sincronização do arquivo."),
+                )
+            }
+            val sha256Hex = diskSha256Hex
             val gguf = GgufParser.parse(finalFile)
             if (!gguf.isStructurallyValid) {
                 finalFile.delete()
@@ -301,16 +325,35 @@ class ModelManager(
             ?: return@withContext Result.failure(IllegalArgumentException("Modelo não encontrado."))
 
         if (model.isActiveDefault) {
-            runCatching { inferenceEngine.unload() }
+            val unloadRes = runCatching { inferenceEngine.unload() }.getOrElse { Result.failure(it) }
+            if (unloadRes.isFailure) {
+                return@withContext Result.failure(
+                    unloadRes.exceptionOrNull() ?: IllegalStateException("Não foi possível descarregar o modelo ativo."),
+                )
+            }
             settingsRepository.updateSettings(activeModelId = "", preferredModelPath = "")
         }
 
         val managedFile = File(model.managedFilePath)
         val isInsideManagedDir = managedFile.canonicalPath.startsWith(modelsDir.canonicalPath)
         val deletedFile = if (isInsideManagedDir && managedFile.exists()) {
-            managedFile.delete()
+            managedFile.delete() && !managedFile.exists()
         } else {
             true
+        }
+        if (!deletedFile) {
+            auditLogger.recordOperation(
+                toolName = "model_delete",
+                riskLevel = "LEVEL_3_DESTRUCTIVE_OR_EXEC",
+                decision = "FAILED_FILE_LOCKED",
+                targetSummary = model.displayName,
+                outcome = "DELETE_ABORTED_FILE_STILL_EXISTS",
+                verified = false,
+                durationMs = System.currentTimeMillis() - startMs,
+            )
+            return@withContext Result.failure(
+                IllegalStateException("Não foi possível excluir '${managedFile.name}' do disco (arquivo em uso ou bloqueado)."),
+            )
         }
         localModelDao.deleteById(modelId)
 
@@ -319,11 +362,24 @@ class ModelManager(
             riskLevel = "LEVEL_3_DESTRUCTIVE_OR_EXEC",
             decision = "ALLOWED_CONFIRMED",
             targetSummary = model.displayName,
-            outcome = if (deletedFile) "MANAGED_COPY_DELETED" else "DB_REMOVED_FILE_LOCKED",
+            outcome = "MANAGED_COPY_DELETED",
             verified = !managedFile.exists(),
             durationMs = System.currentTimeMillis() - startMs,
         )
         Result.success(Unit)
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(COPY_BUFFER_BYTES)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     companion object {

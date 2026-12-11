@@ -25,6 +25,8 @@ import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -68,6 +70,11 @@ fun ModelsScreen(
     onDeleteWhisperModel: (String) -> Unit = {},
     onImportOnnxUri: (Uri) -> Unit = {},
     onDeleteOnnxModel: (String) -> Unit = {},
+    onImportPiperUris: (List<Uri>) -> Unit = {},
+    onSelectPiperVoice: (String) -> Unit = {},
+    onDeletePiperVoice: (String) -> Unit = {},
+    onTestSpeakPiper: () -> Unit = {},
+    onStopPiper: () -> Unit = {},
     onDismissNotice: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -79,6 +86,9 @@ fun ModelsScreen(
     }
     val onnxPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportOnnxUri(uri)
+    }
+    val piperPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) onImportPiperUris(uris)
     }
     var pendingDelete by remember { mutableStateOf<LocalModelEntity?>(null) }
 
@@ -183,6 +193,19 @@ fun ModelsScreen(
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
+                        )
+                    }
+                    uiState.resourceSnapshot?.let { res ->
+                        val loadedParts = listOfNotNull(
+                            if (res.qwenLoaded) "Qwen3.5" else null,
+                            if (res.whisperLoaded) "Whisper" else null,
+                            if (res.piperLoaded) "Piper" else null,
+                        )
+                        Text(
+                            text = "Motores em RAM: ${if (loadedParts.isEmpty()) "nenhum" else loadedParts.joinToString(", ")}" +
+                                (res.lastEvictionNote?.let { " • $it" } ?: ""),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -347,6 +370,92 @@ fun ModelsScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // Seção Piper TTS Offline (.onnx + .onnx.json)
+            item {
+                val piper = uiState.piperState
+                Card(
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Síntese de Voz Offline • Piper TTS", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "${piper.voices.size} voz(es) • selecione os arquivos .onnx e .onnx.json juntos",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { piperPicker.launch(arrayOf("*/*")) },
+                                modifier = Modifier.testTag("import_piper_button"),
+                            ) {
+                                Icon(Icons.Filled.RecordVoiceOver, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Importar Voz")
+                            }
+                        }
+                        piper.voices.forEach { voice ->
+                            val isActive = voice.onnxPath == piper.activeVoicePath
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(voice.voiceName, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "${voice.onnxSizeBytes / (1024L * 1024L)} MB • ${voice.languageCode ?: "pt-br"} • " +
+                                            if (voice.hasConfigJson) "${voice.sampleRate ?: 22050} Hz" else "Falta .onnx.json",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (voice.hasConfigJson) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (isActive) {
+                                        AssistChip(onClick = {}, label = { Text("Ativa") })
+                                    } else {
+                                        TextButton(onClick = { onSelectPiperVoice(voice.onnxPath) }) { Text("Usar") }
+                                    }
+                                    IconButton(onClick = { onDeletePiperVoice(voice.onnxPath) }) {
+                                        Icon(Icons.Filled.DeleteOutline, contentDescription = "Remover voz Piper")
+                                    }
+                                }
+                            }
+                        }
+                        if (piper.voices.any { it.hasConfigJson }) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (piper.isSpeaking) {
+                                    OutlinedButton(onClick = onStopPiper) {
+                                        Icon(Icons.Filled.Stop, contentDescription = null)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Parar Fala")
+                                    }
+                                } else {
+                                    FilledTonalButton(
+                                        onClick = onTestSpeakPiper,
+                                        modifier = Modifier.testTag("test_piper_speak_button"),
+                                    ) {
+                                        Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Testar Voz Piper")
+                                    }
+                                }
+                            }
+                        }
+                        piper.lastError?.let { err ->
+                            Text(err, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }

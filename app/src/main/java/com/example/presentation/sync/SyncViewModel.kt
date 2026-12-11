@@ -98,8 +98,7 @@ class SyncViewModel(
     fun refreshLocalQr() {
         viewModelScope.launch {
             runCatching {
-                val payload = syncEngine.buildLocalPairingQrPayload()
-                val json = QrPairingCodec.encodePayload(payload)
+                val json = syncEngine.buildSignedPairingQrJson()
                 val matrix = QrPairingCodec.generateQrMatrix(json, 180)
                 localQrJsonFlow.value = json
                 localQrMatrixFlow.value = matrix

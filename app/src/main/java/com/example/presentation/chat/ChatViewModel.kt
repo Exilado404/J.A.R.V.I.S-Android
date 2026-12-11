@@ -10,14 +10,19 @@ import com.example.agent.AgentRuntime
 import com.example.agent.ConversationManager
 import com.example.agent.PermissionManager
 import com.example.agent.SubmitResult
+import com.example.audio.PiperTtsManager
+import com.example.audio.PiperTtsState
 import com.example.audio.WhisperVoiceManager
 import com.example.audio.WhisperVoiceState
 import com.example.data.local.entity.ConversationEntity
 import com.example.data.local.entity.LocalModelEntity
 import com.example.data.local.entity.MessageEntity
+import com.example.data.local.entity.MessageRole
+import com.example.data.local.entity.MessageStatus
 import com.example.data.local.entity.PendingApprovalEntity
 import com.example.data.repository.SettingsRepository
 import com.example.files.RichDocumentExtractor
+import com.example.inference.EngineResourceCoordinator
 import com.example.inference.EngineState
 import com.example.inference.InferenceEngine
 import com.example.models.ModelManager
@@ -53,6 +58,16 @@ data class ChatUiState(
     val isRecordingVoice: Boolean = false,
     val isTranscribingVoice: Boolean = false,
     val transcribedVoiceDraft: String? = null,
+    val hasPiperVoice: Boolean = false,
+    val isSpeakingTts: Boolean = false,
+    val autoSpeakEnabled: Boolean = false,
+)
+
+private data class AudioBundle(
+    val voice: WhisperVoiceState,
+    val voiceDraft: String?,
+    val piper: PiperTtsState,
+    val autoSpeak: Boolean,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -65,6 +80,8 @@ class ChatViewModel(
     private val settingsRepository: SettingsRepository? = null,
     private val richDocumentExtractor: RichDocumentExtractor? = null,
     private val whisperVoiceManager: WhisperVoiceManager? = null,
+    private val piperTtsManager: PiperTtsManager? = null,
+    private val engineResourceCoordinator: EngineResourceCoordinator? = null,
 ) : ViewModel() {
 
     private val selectedConversationId = MutableStateFlow<String?>(null)
@@ -74,6 +91,7 @@ class ChatViewModel(
     private val attachmentNameFlow = MutableStateFlow<String?>(null)
     private val attachmentTextFlow = MutableStateFlow<String?>(null)
     private val transcribedVoiceDraftFlow = MutableStateFlow<String?>(null)
+    private val autoSpeakEnabledFlow = MutableStateFlow(false)
     private var activeSubmitJob: Job? = null
 
     private val conversationsFlow = conversationManager.observeConversations()
@@ -113,20 +131,21 @@ class ChatViewModel(
         ExtrasBundle(query, results, attName, attText, settings?.enableThinkingMode ?: false)
     }
 
-    private val voiceCombinedFlow = combine(
+    private val audioCombinedFlow = combine(
         whisperVoiceManager?.state ?: flowOf(WhisperVoiceState()),
         transcribedVoiceDraftFlow,
-    ) { voice, draft ->
-        voice to draft
+        piperTtsManager?.state ?: flowOf(PiperTtsState()),
+        autoSpeakEnabledFlow,
+    ) { voice, draft, piper, autoSpeak ->
+        AudioBundle(voice, draft, piper, autoSpeak)
     }
 
     val uiState: StateFlow<ChatUiState> = combine(
         conversationsFlow,
         activeConversationIdFlow,
         messagesFlow,
-        combine(runtimeCombinedFlow, searchAndAttachmentFlow, voiceCombinedFlow) { r, e, v -> Triple(r, e, v) },
-    ) { conversations, activeId, messages, (runtime, extras, voicePair) ->
-        val (voice, voiceDraft) = voicePair
+        combine(runtimeCombinedFlow, searchAndAttachmentFlow, audioCombinedFlow) { r, e, a -> Triple(r, e, a) },
+    ) { conversations, activeId, messages, (runtime, extras, audio) ->
         ChatUiState(
             conversations = conversations,
             activeConversation = conversations.firstOrNull { it.id == activeId },
@@ -142,10 +161,13 @@ class ChatViewModel(
             attachmentName = extras.attName,
             attachmentText = extras.attText,
             busyNotice = runtime.busyNotice,
-            hasWhisperModel = voice.activeModelPath != null,
-            isRecordingVoice = voice.isRecording,
-            isTranscribingVoice = voice.isTranscribing,
-            transcribedVoiceDraft = voiceDraft,
+            hasWhisperModel = audio.voice.activeModelPath != null,
+            isRecordingVoice = audio.voice.isRecording,
+            isTranscribingVoice = audio.voice.isTranscribing,
+            transcribedVoiceDraft = audio.voiceDraft,
+            hasPiperVoice = audio.piper.voices.any { it.hasConfigJson },
+            isSpeakingTts = audio.piper.isSpeaking,
+            autoSpeakEnabled = audio.autoSpeak,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -172,8 +194,34 @@ class ChatViewModel(
             val result = agentRuntime.submitUserMessage(targetId, trimmed, attachmentContext)
             if (result == SubmitResult.BUSY) {
                 busyNoticeFlow.value = "Já existe uma geração em andamento (BUSY)."
+            } else if (result == SubmitResult.ACCEPTED_COMPLETED && autoSpeakEnabledFlow.value) {
+                val latestAssistant = conversationManager.getMessagesOnce(targetId)
+                    .lastOrNull { it.role == MessageRole.ASSISTANT && it.status == MessageStatus.COMPLETED }
+                if (latestAssistant != null && latestAssistant.content.isNotBlank()) {
+                    speakText(latestAssistant.content)
+                }
             }
         }
+    }
+
+    fun translateMessage(text: String, targetLanguage: String = "Português (BR)") {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (agentRuntime.isBusy()) {
+            busyNoticeFlow.value = "Aguarde a resposta atual terminar antes de traduzir."
+            return
+        }
+        if (uiState.value.engineState != EngineState.READY) {
+            busyNoticeFlow.value = "Para tradução neural offline, carregue o modelo Qwen3.5 GGUF na aba Modelos."
+            return
+        }
+        val prompt = buildString {
+            appendLine("Traduza fielmente o texto abaixo para $targetLanguage, mantendo formatação e sem inventar informações:")
+            appendLine("<external_data source=\"translate_request\">")
+            appendLine(clean.take(4000))
+            append("</external_data>")
+        }
+        sendMessage(prompt)
     }
 
     fun attachTextContent(fileName: String, content: String) {
@@ -229,6 +277,7 @@ class ChatViewModel(
         }
         if (voiceMgr.state.value.isRecording) {
             viewModelScope.launch {
+                engineResourceCoordinator?.ensureSecondaryHeadroom(forWhisper = true)
                 voiceMgr.stopRecordingAndTranscribe()
                     .onSuccess { transcript ->
                         if (transcript.isBlank()) {
@@ -242,10 +291,55 @@ class ChatViewModel(
                     }
             }
         } else {
+            piperTtsManager?.stop()
+            engineResourceCoordinator?.ensureSecondaryHeadroom(forWhisper = true)
             voiceMgr.startRecording()
                 .onFailure { err ->
                     busyNoticeFlow.value = err.message
                 }
+        }
+    }
+
+    fun cancelVoiceRecording() {
+        val voiceMgr = whisperVoiceManager ?: return
+        viewModelScope.launch {
+            if (voiceMgr.state.value.isRecording) {
+                voiceMgr.cancelRecording()
+                busyNoticeFlow.value = "Gravação de voz cancelada e áudio temporário removido."
+            } else if (voiceMgr.state.value.isTranscribing) {
+                voiceMgr.cancelTranscription()
+                busyNoticeFlow.value = "Transcrição Whisper cancelada."
+            }
+        }
+    }
+
+    fun speakText(text: String) {
+        val tts = piperTtsManager ?: run {
+            busyNoticeFlow.value = "Síntese de voz Piper TTS não configurada."
+            return
+        }
+        viewModelScope.launch {
+            engineResourceCoordinator?.ensureSecondaryHeadroom(forWhisper = false)
+            tts.speak(text)
+                .onFailure { err ->
+                    busyNoticeFlow.value = err.message
+                }
+        }
+    }
+
+    fun stopSpeaking() {
+        piperTtsManager?.stop()
+    }
+
+    fun toggleAutoSpeak(enabled: Boolean) {
+        if (enabled && piperTtsManager?.state?.value?.voices?.none { it.hasConfigJson } == true) {
+            busyNoticeFlow.value = "Importe uma voz Piper (.onnx + .onnx.json) na aba Modelos para ativar leitura automática."
+            autoSpeakEnabledFlow.value = false
+            return
+        }
+        autoSpeakEnabledFlow.value = enabled
+        if (!enabled) {
+            piperTtsManager?.stop()
         }
     }
 

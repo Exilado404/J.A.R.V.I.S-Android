@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -38,8 +39,10 @@ class AuditLogger(
     ): String {
         val opId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
-        val detailsJson = JSONObject().apply {
-            details.forEach { (k, v) -> put(k, v ?: JSONObject.NULL) }
+        val sanitizedJson = JSONObject().apply {
+            details.forEach { (k, v) ->
+                put(k, sanitizeValue(k, v))
+            }
         }.toString()
 
         val entry = OperationLogEntity(
@@ -47,16 +50,69 @@ class AuditLogger(
             toolName = toolName,
             riskLevel = riskLevel,
             decision = decision,
-            targetSummary = targetSummary.take(240),
-            outcome = outcome.take(240),
+            targetSummary = redactInlineSecrets(targetSummary).take(240),
+            outcome = redactInlineSecrets(outcome).take(240),
             verified = verified,
             durationMs = durationMs.coerceAtLeast(0L),
-            detailsJson = detailsJson,
+            detailsJson = sanitizedJson,
             createdAt = now,
         )
         operationLogDao.insert(entry)
         appendJsonl(entry)
         return opId
+    }
+
+    private fun sanitizeValue(key: String, value: Any?): Any {
+        if (value == null || value === JSONObject.NULL) return JSONObject.NULL
+        if (isSensitiveKey(key)) return REDACTED_MARKER
+        return when (value) {
+            is JSONObject -> sanitizeJsonObject(value)
+            is JSONArray -> sanitizeJsonArray(value)
+            is Map<*, *> -> JSONObject().apply {
+                value.forEach { (mk, mv) ->
+                    val kStr = mk?.toString().orEmpty()
+                    put(kStr, sanitizeValue(kStr, mv))
+                }
+            }
+            is Iterable<*> -> JSONArray().apply {
+                value.forEach { item -> put(sanitizeValue("", item)) }
+            }
+            is String -> redactInlineSecrets(value).take(500)
+            else -> value
+        }
+    }
+
+    private fun sanitizeJsonObject(obj: JSONObject): JSONObject {
+        val clean = JSONObject()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            clean.put(k, sanitizeValue(k, obj.opt(k)))
+        }
+        return clean
+    }
+
+    private fun sanitizeJsonArray(arr: JSONArray): JSONArray {
+        val clean = JSONArray()
+        for (i in 0 until arr.length()) {
+            clean.put(sanitizeValue("", arr.opt(i)))
+        }
+        return clean
+    }
+
+    private fun isSensitiveKey(rawKey: String): Boolean {
+        val lower = rawKey.lowercase()
+        if (lower.isBlank()) return false
+        return SENSITIVE_KEY_TOKENS.any { token -> lower.contains(token) }
+    }
+
+    private fun redactInlineSecrets(text: String): String {
+        return text
+            .replace(Regex("(?i)(bearer\\s+)[a-z0-9._\\-+/=]{8,}"), "$1$REDACTED_MARKER")
+            .replace(
+                Regex("(?i)((?:token|secret|password|passwd|api[_-]?key|vaultkey|private[_-]?key|signature|authorization)\\s*[:=]\\s*['\"]?)([^\\s,'\"}\\]]+)"),
+                "$1$REDACTED_MARKER",
+            )
     }
 
     private suspend fun appendJsonl(entry: OperationLogEntity) {
@@ -88,5 +144,25 @@ class AuditLogger(
                 if (auditFile.exists()) auditFile.writeText("")
             }
         }
+    }
+
+    companion object {
+        private const val REDACTED_MARKER = "[REDIGIDO]"
+        private val SENSITIVE_KEY_TOKENS = listOf(
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "priv",
+            "private",
+            "vaultkey",
+            "signature",
+            "authorization",
+            "cookie",
+            "credential",
+            "api_key",
+            "apikey",
+            "ciphertext",
+        )
     }
 }

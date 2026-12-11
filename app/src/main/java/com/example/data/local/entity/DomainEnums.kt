@@ -99,6 +99,7 @@ enum class SyncOutboxStatus(val labelPtBr: String) {
 
 enum class ApprovalStatus(val labelPtBr: String) {
     PENDING("Pendente"),
+    EXECUTING("Em execução"),
     APPROVED("Aprovada"),
     DENIED("Negada"),
     EXPIRED("Expirada"),

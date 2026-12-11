@@ -1,4 +1,5 @@
-import { authenticateDeviceRequest, nonceInsertStatement } from '../auth.js';
+import { authenticateDeviceRequest, nonceInsertStatement, pruneExpiredNoncesStatement } from '../auth.js';
+import { decodeBase64 } from '../crypto.js';
 import { Env, errorResponse, jsonResponse } from '../types.js';
 
 interface IncomingEnvelope {
@@ -29,26 +30,57 @@ export async function handlePostVaultEnvelopes(request: Request, env: Env): Prom
   }
 
   const envelopes = body.envelopes ?? [];
-  if (!Array.isArray(envelopes) || envelopes.length === 0) {
-    return errorResponse('Lista de envelopes vazia.', 400);
+  if (!Array.isArray(envelopes) || envelopes.length === 0 || envelopes.length > 100) {
+    return errorResponse('Lista de envelopes vazia ou excede limite de 100 itens.', 400);
   }
 
   const now = Date.now();
-  const stmts: D1PreparedStatement[] = [nonceInsertStatement(env, ctx.device.device_id, ctx.nonce)];
+  const stmts: D1PreparedStatement[] = [
+    pruneExpiredNoncesStatement(env, now),
+    nonceInsertStatement(env, ctx.device.device_id, ctx.nonce),
+  ];
 
   for (const e of envelopes) {
-    if (e.vaultId !== ctx.device.vault_id || e.senderDeviceId !== ctx.device.device_id) {
-      return errorResponse('Envelope com vaultId ou senderDeviceId inconsistente.', 400);
+    if (
+      !e.envelopeId ||
+      e.vaultId !== ctx.device.vault_id ||
+      e.senderDeviceId !== ctx.device.device_id ||
+      !e.recipientDeviceId ||
+      !Number.isInteger(e.keyEpoch) ||
+      e.keyEpoch < 1
+    ) {
+      return errorResponse('Envelope com campos inválidos ou inconsistentes.', 400);
     }
-    // Somente destinatários NÃO revogados podem receber envelopes de chave
+    try {
+      const ephLen = decodeBase64(e.ephemeralX25519PubB64).length;
+      const nonceLen = decodeBase64(e.nonceB64).length;
+      const ctLen = decodeBase64(e.ciphertextB64).length;
+      if (ephLen !== 32 || nonceLen !== 24 || ctLen < 16 || ctLen > 4096) {
+        return errorResponse('Tamanho inválido de chave efêmera, nonce (24B) ou ciphertext no envelope.', 400);
+      }
+    } catch {
+      return errorResponse('Base64 inválido nos campos do envelope.', 400);
+    }
+
+    // Sentinela atômica: aborta o batch inteiro se remetente perdeu status OWNER ACTIVE ou se destinatário não existir / estiver REVOKED
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO used_nonces (device_id, nonce, expires_at)
+         SELECT ?1, ?2, 0
+         WHERE NOT EXISTS (
+           SELECT 1 FROM devices s
+           WHERE s.device_id = ?1 AND s.vault_id = ?3 AND s.role = 'OWNER' AND s.status = 'ACTIVE' AND s.key_version = ?4
+         ) OR NOT EXISTS (
+           SELECT 1 FROM devices r
+           WHERE r.device_id = ?5 AND r.vault_id = ?3 AND r.status != 'REVOKED'
+         )`,
+      ).bind(ctx.device.device_id, ctx.nonce, ctx.device.vault_id, ctx.device.key_version, e.recipientDeviceId),
+    );
+
     stmts.push(
       env.DB.prepare(
         `INSERT INTO key_envelopes (envelope_id, vault_id, key_epoch, sender_device_id, recipient_device_id, ephemeral_x25519_pub_b64, nonce_b64, ciphertext_b64, consumed_at, created_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9
-         WHERE EXISTS (
-           SELECT 1 FROM devices r
-           WHERE r.device_id = ?5 AND r.vault_id = ?2 AND r.status != 'REVOKED'
-         )`,
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)`,
       ).bind(
         e.envelopeId,
         e.vaultId,
@@ -66,7 +98,7 @@ export async function handlePostVaultEnvelopes(request: Request, env: Env): Prom
   try {
     await env.DB.batch(stmts);
   } catch {
-    return errorResponse('Falha ou replay ao gravar envelopes de chave.', 409, 'ENVELOPE_CONFLICT');
+    return errorResponse('Falha ao gravar envelopes: destinatário revogado/inexistente ou replay.', 409, 'ENVELOPE_CONFLICT');
   }
 
   return jsonResponse({ ok: true, stored: envelopes.length }, 201);
@@ -140,14 +172,22 @@ export async function handleAckVaultEpoch(request: Request, env: Env): Promise<R
   const now = Date.now();
   try {
     await env.DB.batch([
+      pruneExpiredNoncesStatement(env, now),
       nonceInsertStatement(env, ctx.device.device_id, ctx.nonce),
       env.DB.prepare(
         `INSERT INTO used_nonces (device_id, nonce, expires_at)
          SELECT ?1, ?2, 0
          WHERE NOT EXISTS (
-           SELECT 1 FROM devices d WHERE d.device_id = ?1 AND d.vault_id = ?3 AND d.status != 'REVOKED' AND d.key_version = ?4
+           SELECT 1
+           FROM devices d
+           JOIN vault_state v ON v.vault_id = d.vault_id
+           WHERE d.device_id = ?1
+             AND d.vault_id = ?3
+             AND d.status != 'REVOKED'
+             AND d.key_version = ?4
+             AND v.current_key_epoch >= ?5
          )`,
-      ).bind(ctx.device.device_id, ctx.nonce, vaultId, ctx.device.key_version),
+      ).bind(ctx.device.device_id, ctx.nonce, vaultId, ctx.device.key_version, keyEpoch),
       env.DB.prepare(
         `INSERT INTO device_epoch_acks (vault_id, device_id, key_epoch, acked_at)
          VALUES (?1, ?2, ?3, ?4)
@@ -165,7 +205,7 @@ export async function handleAckVaultEpoch(request: Request, env: Env): Promise<R
       ).bind(now, vaultId, ctx.device.device_id, keyEpoch),
     ]);
   } catch {
-    return errorResponse('Falha ao confirmar recebimento da época (replay ou dispositivo revogado).', 409);
+    return errorResponse('Falha ao confirmar recebimento da época (replay, época inválida ou dispositivo revogado).', 409);
   }
 
   return jsonResponse({ ok: true, vaultId, deviceId: ctx.device.device_id, keyEpoch, status: 'ACTIVE' });

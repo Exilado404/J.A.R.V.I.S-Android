@@ -71,6 +71,12 @@ class SyncEngine(
         )
     }
 
+    suspend fun buildSignedPairingQrJson(): String {
+        val id = getOrCreateLocalIdentity()
+        val payload = buildLocalPairingQrPayload()
+        return QrPairingCodec.encodeSignedPayload(payload, id.ed25519PrivateKey32)
+    }
+
     fun computeSasForPeer(peer: PairingQrPayload): String {
         val local = getOrCreateLocalIdentity()
         return JarvisCrypto.computeSasCode(
@@ -284,7 +290,15 @@ class SyncEngine(
         client.ackEpochKey(workerUrl, local, vaultId, newEpoch)
             .getOrElse { return@withContext Result.failure(it) }
 
-        val activePeers = refreshRemoteDevices().getOrDefault(emptyList())
+        val refreshedDevices = refreshRemoteDevices()
+            .getOrElse { err ->
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "Dispositivo '$targetDeviceId' revogado (nova época=$newEpoch), mas falhou ao obter pares ativos para distribuição de envelopes: ${err.message}",
+                    ),
+                )
+            }
+        val activePeers = refreshedDevices
             .filter { it.status == DevicePairingStatus.ACTIVE && it.deviceId != local.deviceId && it.deviceId != targetDeviceId }
 
         if (activePeers.isNotEmpty()) {
@@ -335,9 +349,13 @@ class SyncEngine(
         val vaultKey = secretStore.getVaultKey(epoch)
             ?: return@withContext Result.failure(IllegalStateException("Chave do cofre (época $epoch) indisponível localmente."))
 
-        // 1. Prepara eventos apenas para memórias com scope == SHARED (nunca LOCAL_ONLY nem PRIVATE)
+        // 1. Prepara eventos UPSERT (apenas scope == SHARED) e DELETE (tombstones pendentes)
         val pendingMemories = memoryRepository.getPendingSharedOnce()
             .filter { it.scope == MemoryScope.SHARED }
+        val pendingTombstones = memoryRepository.getPendingTombstonesOnce()
+
+        val memoryByEventId = mutableMapOf<String, Long>()
+        val tombstoneByEventId = mutableMapOf<String, String>()
 
         var nextSeq = syncEventDao.getMaxClientSeq()
         val now = System.currentTimeMillis()
@@ -383,6 +401,46 @@ class SyncEngine(
                     updatedAt = now,
                 ),
             )
+            memoryByEventId[eventId] = mem.id
+        }
+
+        for (tomb in pendingTombstones) {
+            nextSeq += 1
+            val eventId = UUID.randomUUID().toString()
+            val payloadObj = JSONObject().apply {
+                put("schema", 1)
+                put("globalId", tomb.globalId)
+                put("version", tomb.memoryVersion)
+                put("deleted", true)
+                put("deletedAt", tomb.deletedAt)
+                put("originDeviceId", local.deviceId)
+            }
+            val canonicalUtf8 = Rfc8785CanonicalJson.canonicalize(payloadObj).toByteArray(Charsets.UTF_8)
+            val subkey = JarvisCrypto.deriveEventSubkey(vaultKey, settings.vaultId, epoch, eventId)
+            val aad = JarvisCrypto.eventAad(settings.vaultId, epoch, eventId, tomb.globalId, nextSeq, "DELETE")
+            val encrypted = JarvisCrypto.encryptXChaCha20Poly1305(subkey, canonicalUtf8, aad)
+            val ctB64 = JarvisCrypto.encodeBase64(encrypted.ciphertextAndTag)
+            val nonceB64 = JarvisCrypto.encodeBase64(encrypted.nonce24)
+            val ctSha = JarvisCrypto.sha256Hex(encrypted.ciphertextAndTag)
+
+            syncEventDao.upsert(
+                SyncEventEntity(
+                    eventId = eventId,
+                    entityId = tomb.globalId,
+                    op = "DELETE",
+                    keyEpoch = epoch,
+                    clientSeq = nextSeq,
+                    serverSeq = null,
+                    ciphertextB64 = ctB64,
+                    nonceB64 = nonceB64,
+                    ciphertextSha256 = ctSha,
+                    status = SyncOutboxStatus.PENDING,
+                    errorMessage = null,
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            )
+            tombstoneByEventId[eventId] = tomb.globalId
         }
 
         val outbox = syncEventDao.getPendingOrFailed()
@@ -409,15 +467,32 @@ class SyncEngine(
                 return@withContext Result.failure(IllegalStateException(msg))
             }
             val acked = pushResp.getOrThrow().optJSONArray("accepted")
+            val acceptedIds = mutableSetOf<String>()
             for (i in 0 until (acked?.length() ?: 0)) {
                 val obj = acked?.optJSONObject(i) ?: continue
                 val evId = obj.getString("eventId")
                 val sSeq = obj.getLong("serverSeq")
                 syncEventDao.updateStatus(evId, SyncOutboxStatus.PUSHED, sSeq, null, System.currentTimeMillis())
+                acceptedIds.add(evId)
                 pushedCount += 1
             }
-            for (mem in pendingMemories) {
-                memoryRepository.updateSyncState(mem.id, SyncState.SYNCED)
+            // Somente eventos confirmados como aceitos avançam para SYNCED; pendentes/rejeitados permanecem FAILED
+            outbox.filter { it.eventId !in acceptedIds }.forEach { unaccepted ->
+                syncEventDao.updateStatus(
+                    unaccepted.eventId,
+                    SyncOutboxStatus.FAILED,
+                    null,
+                    "Evento não confirmado na resposta do servidor.",
+                    System.currentTimeMillis(),
+                )
+            }
+            acceptedIds.forEach { evId ->
+                memoryByEventId[evId]?.let { memId ->
+                    memoryRepository.updateSyncState(memId, SyncState.SYNCED)
+                }
+                tombstoneByEventId[evId]?.let { tombGlobalId ->
+                    memoryRepository.markTombstoneSynced(tombGlobalId)
+                }
             }
         }
 
@@ -466,23 +541,32 @@ class SyncEngine(
                 aad = aad,
             )
             val payload = JSONObject(String(decryptedBytes, Charsets.UTF_8))
-            val cat = MemoryCategory.entries.firstOrNull { it.name == payload.optString("category") }
-                ?: MemoryCategory.KNOWLEDGE
-            val scope = MemoryScope.entries.firstOrNull { it.name == payload.optString("scope") }
-                ?: MemoryScope.SHARED
 
-            memoryRepository.upsertFromRemoteSync(
-                globalId = payload.getString("globalId"),
-                category = cat,
-                title = payload.getString("title"),
-                content = payload.getString("content"),
-                scope = scope,
-                tags = payload.optString("tags", ""),
-                importance = payload.optInt("importance", 3),
-                remoteVersion = payload.optInt("version", 1),
-                remoteUpdatedAt = payload.optLong("updatedAt", System.currentTimeMillis()),
-                originDeviceId = remote.originDeviceId,
-            )
+            if (remote.op == "DELETE" || payload.optBoolean("deleted", false)) {
+                memoryRepository.applyRemoteDelete(
+                    globalId = payload.optString("globalId").ifBlank { remote.entityId },
+                    remoteVersion = payload.optInt("version", 1),
+                    originDeviceId = remote.originDeviceId,
+                )
+            } else {
+                val cat = MemoryCategory.entries.firstOrNull { it.name == payload.optString("category") }
+                    ?: MemoryCategory.KNOWLEDGE
+                val scope = MemoryScope.entries.firstOrNull { it.name == payload.optString("scope") }
+                    ?: MemoryScope.SHARED
+
+                memoryRepository.upsertFromRemoteSync(
+                    globalId = payload.getString("globalId"),
+                    category = cat,
+                    title = payload.getString("title"),
+                    content = payload.getString("content"),
+                    scope = scope,
+                    tags = payload.optString("tags", ""),
+                    importance = payload.optInt("importance", 3),
+                    remoteVersion = payload.optInt("version", 1),
+                    remoteUpdatedAt = payload.optLong("updatedAt", System.currentTimeMillis()),
+                    originDeviceId = remote.originDeviceId,
+                )
+            }
             syncEventDao.upsert(
                 SyncEventEntity(
                     eventId = remote.eventId,

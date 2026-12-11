@@ -1,14 +1,18 @@
 package com.example.data.repository
 
+import androidx.room.RoomDatabase
+import androidx.room.withTransaction
 import com.example.data.local.dao.MemoryConflictDao
 import com.example.data.local.dao.MemoryDao
 import com.example.data.local.dao.MemoryHistoryDao
+import com.example.data.local.dao.SyncTombstoneDao
 import com.example.data.local.entity.MemoryCategory
 import com.example.data.local.entity.MemoryConflictEntity
 import com.example.data.local.entity.MemoryEntity
 import com.example.data.local.entity.MemoryHistoryEntity
 import com.example.data.local.entity.MemoryScope
 import com.example.data.local.entity.SyncState
+import com.example.data.local.entity.SyncTombstoneEntity
 import kotlinx.coroutines.flow.Flow
 import java.util.UUID
 
@@ -22,6 +26,8 @@ class MemoryRepository(
     private val memoryDao: MemoryDao,
     private val memoryHistoryDao: MemoryHistoryDao? = null,
     private val memoryConflictDao: MemoryConflictDao? = null,
+    private val syncTombstoneDao: SyncTombstoneDao? = null,
+    private val database: RoomDatabase? = null,
 ) {
     fun observeAll(): Flow<List<MemoryEntity>> = memoryDao.observeAll()
 
@@ -149,51 +155,65 @@ class MemoryRepository(
     }
 
     /**
-     * Compacta memórias de resumo/baixa prioridade duplicadas preservando versões anteriores em memory_history
-     * e nunca apagando entradas automaticamente.
+     * Compacta memórias de resumo duplicadas em uma única transação:
+     * preserva versões completas em memory_history, remove os registros antigos de memory_entries (e FTS4),
+     * e emite tombstones quando escopo == SHARED.
      */
     suspend fun compactSimilarMemories(scope: MemoryScope = MemoryScope.LOCAL_ONLY): MemoryCompactionReport {
-        val candidates = memoryDao.getAllOnce()
-            .filter { it.scope == scope && it.category == MemoryCategory.SUMMARIES }
-        if (candidates.size < 3) {
-            return MemoryCompactionReport(0, 0, null)
-        }
-        val ordered = candidates.sortedBy { it.updatedAt }
-        val combinedBody = ordered.joinToString("\n• ", prefix = "• ") { "${it.title}: ${it.content}" }
-        val primary = ordered.last()
-        val archived = ordered.dropLast(1)
-        var historyCount = 0
-        val now = System.currentTimeMillis()
-        archived.forEach { old ->
-            memoryHistoryDao?.insert(
-                MemoryHistoryEntity(
-                    memoryId = old.id,
-                    globalId = old.globalId,
-                    version = old.version,
-                    title = old.title,
-                    content = old.content,
-                    scope = old.scope,
-                    changeReason = "compacted_into_${primary.globalId}",
-                    createdAt = now,
-                ),
+        return runInTransaction {
+            val candidates = memoryDao.getAllOnce()
+                .filter { it.scope == scope && it.category == MemoryCategory.SUMMARIES }
+            if (candidates.size < 3) {
+                return@runInTransaction MemoryCompactionReport(0, 0, null)
+            }
+            val ordered = candidates.sortedBy { it.updatedAt }
+            val combinedBody = ordered.joinToString("\n• ", prefix = "• ") { "${it.title}: ${it.content}" }
+            val primary = ordered.last()
+            val archived = ordered.dropLast(1)
+            var historyCount = 0
+            val now = System.currentTimeMillis()
+            archived.forEach { old ->
+                memoryHistoryDao?.insert(
+                    MemoryHistoryEntity(
+                        memoryId = old.id,
+                        globalId = old.globalId,
+                        version = old.version,
+                        title = old.title,
+                        content = old.content,
+                        scope = old.scope,
+                        changeReason = "compacted_into_${primary.globalId}",
+                        createdAt = now,
+                    ),
+                )
+                memoryDao.deleteById(old.id)
+                if (old.scope == MemoryScope.SHARED) {
+                    syncTombstoneDao?.upsert(
+                        SyncTombstoneEntity(
+                            globalId = old.globalId,
+                            memoryVersion = old.version,
+                            deletedAt = now,
+                            syncState = SyncState.PENDING_SYNC,
+                        ),
+                    )
+                }
+                historyCount += 1
+            }
+            updateMemory(
+                id = primary.id,
+                category = MemoryCategory.SUMMARIES,
+                title = "Resumo consolidado (${ordered.size} registros)",
+                content = combinedBody.take(4000),
+                scope = scope,
+                tags = ordered.flatMap { it.tags.split(",") }.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(","),
+                importance = primary.importance,
+                changeReason = "compaction_summary",
             )
-            historyCount += 1
+            MemoryCompactionReport(
+                consolidatedCount = archived.size,
+                preservedHistoryEntries = historyCount,
+                summaryMemoryId = primary.id,
+            )
         }
-        updateMemory(
-            id = primary.id,
-            category = MemoryCategory.SUMMARIES,
-            title = "Resumo consolidado (${ordered.size} registros)",
-            content = combinedBody.take(4000),
-            scope = scope,
-            tags = ordered.flatMap { it.tags.split(",") }.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(","),
-            importance = primary.importance,
-            changeReason = "compaction_summary",
-        )
-        return MemoryCompactionReport(
-            consolidatedCount = archived.size,
-            preservedHistoryEntries = historyCount,
-            summaryMemoryId = primary.id,
-        )
     }
 
     suspend fun upsertFromRemoteSync(
@@ -350,8 +370,68 @@ class MemoryRepository(
         )
     }
 
+    suspend fun applyRemoteDelete(globalId: String, remoteVersion: Int, originDeviceId: String) {
+        runInTransaction {
+            val now = System.currentTimeMillis()
+            val existing = memoryDao.getByGlobalId(globalId)
+            if (existing != null) {
+                memoryHistoryDao?.insert(
+                    MemoryHistoryEntity(
+                        memoryId = existing.id,
+                        globalId = existing.globalId,
+                        version = existing.version,
+                        title = existing.title,
+                        content = existing.content,
+                        scope = existing.scope,
+                        changeReason = "remote_delete_from_$originDeviceId",
+                        createdAt = now,
+                    ),
+                )
+                memoryDao.deleteById(existing.id)
+                memoryConflictDao?.deleteByGlobalId(globalId)
+            }
+            syncTombstoneDao?.upsert(
+                SyncTombstoneEntity(
+                    globalId = globalId,
+                    memoryVersion = maxOf(remoteVersion, existing?.version ?: 1),
+                    deletedAt = now,
+                    syncState = SyncState.SYNCED,
+                ),
+            )
+        }
+    }
+
+    suspend fun getPendingTombstonesOnce(): List<SyncTombstoneEntity> =
+        syncTombstoneDao?.getPendingOnce().orEmpty()
+
+    suspend fun markTombstoneSynced(globalId: String) {
+        syncTombstoneDao?.updateSyncState(globalId, SyncState.SYNCED)
+    }
+
     suspend fun deleteMemory(id: Long) {
-        memoryDao.deleteById(id)
+        runInTransaction {
+            val existing = memoryDao.getById(id) ?: return@runInTransaction
+            memoryDao.deleteById(id)
+            if (existing.scope == MemoryScope.SHARED) {
+                syncTombstoneDao?.upsert(
+                    SyncTombstoneEntity(
+                        globalId = existing.globalId,
+                        memoryVersion = existing.version,
+                        deletedAt = System.currentTimeMillis(),
+                        syncState = SyncState.PENDING_SYNC,
+                    ),
+                )
+            }
+        }
+    }
+
+    private suspend fun <T> runInTransaction(block: suspend () -> T): T {
+        val db = database
+        return if (db != null) {
+            db.withTransaction { block() }
+        } else {
+            block()
+        }
     }
 
     suspend fun countAll(): Int = memoryDao.countAll()

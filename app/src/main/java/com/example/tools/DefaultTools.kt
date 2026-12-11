@@ -5,7 +5,7 @@ import com.example.agent.PermissionRiskLevel
 import com.example.agent.TaskManager
 import com.example.data.local.entity.MemoryCategory
 import com.example.data.local.entity.MemoryScope
-import com.example.data.local.entity.TaskStatus
+import com.example.files.DocumentIndexRepository
 import com.example.files.SafFileManager
 import com.example.search.InternetSearchManager
 import org.json.JSONArray
@@ -16,6 +16,7 @@ class ToolFactory(
     private val internetSearchManager: InternetSearchManager,
     private val memoryManager: MemoryManager,
     private val taskManager: TaskManager,
+    private val documentIndexRepository: DocumentIndexRepository? = null,
 ) {
     fun buildAllTools(): List<JarvisTool> = listOf(
         listFilesTool(),
@@ -35,6 +36,10 @@ class ToolFactory(
         memoryUpdateTool(),
         taskCreateTool(),
         taskStatusTool(),
+        indexSafDocumentTool(),
+        searchDocumentsTool(),
+        compareDocumentsTool(),
+        summarizeDocumentTool(),
     )
 
     private suspend fun resolveTreeUri(explicit: String): String? {
@@ -147,9 +152,10 @@ class ToolFactory(
             listOf(
                 ToolParamSpec("treeUri", "string", false, "URI da árvore SAF"),
                 ToolParamSpec("parentUri", "string", false, "URI da subpasta"),
-                ToolParamSpec("name", "string", true, "Nome do arquivo"),
-                ToolParamSpec("content", "string", true, "Conteúdo do arquivo"),
+                ToolParamSpec("name", "string", true, "Nome do arquivo", maxLength = 255),
+                ToolParamSpec("content", "string", true, "Conteúdo do arquivo", maxLength = 200_000),
                 ToolParamSpec("mimeType", "string", false, "MIME type"),
+                ToolParamSpec("disambiguate", "boolean", false, "Renomear automaticamente se já existir"),
             ),
         )
 
@@ -183,7 +189,8 @@ class ToolFactory(
             listOf(
                 ToolParamSpec("treeUri", "string", false, "URI da árvore SAF"),
                 ToolParamSpec("parentUri", "string", false, "URI da pasta pai"),
-                ToolParamSpec("name", "string", true, "Nome da pasta"),
+                ToolParamSpec("name", "string", true, "Nome da pasta", maxLength = 255),
+                ToolParamSpec("disambiguate", "boolean", false, "Renomear automaticamente se já existir"),
             ),
         )
 
@@ -215,7 +222,7 @@ class ToolFactory(
             listOf(
                 ToolParamSpec("treeUri", "string", false, "URI da árvore SAF"),
                 ToolParamSpec("documentUri", "string", true, "URI do arquivo"),
-                ToolParamSpec("content", "string", true, "Novo conteúdo"),
+                ToolParamSpec("content", "string", true, "Novo conteúdo", maxLength = 200_000),
                 ToolParamSpec("append", "boolean", false, "Anexar ao final"),
             ),
         )
@@ -249,7 +256,7 @@ class ToolFactory(
                 ToolParamSpec("treeUri", "string", false, "URI da árvore SAF"),
                 ToolParamSpec("parentUri", "string", false, "URI da pasta pai"),
                 ToolParamSpec("documentUri", "string", true, "URI do documento"),
-                ToolParamSpec("newName", "string", true, "Novo nome"),
+                ToolParamSpec("newName", "string", true, "Novo nome", maxLength = 255),
             ),
         )
 
@@ -371,8 +378,8 @@ class ToolFactory(
         override val riskLevel = PermissionRiskLevel.LEVEL_0_READ
         override val schema = ToolSchema(
             listOf(
-                ToolParamSpec("query", "string", true, "Consulta de busca"),
-                ToolParamSpec("maxResults", "integer", false, "Máximo de resultados"),
+                ToolParamSpec("query", "string", true, "Consulta de busca", maxLength = 300),
+                ToolParamSpec("maxResults", "integer", false, "Máximo de resultados", minInt = 1, maxInt = 15),
             ),
         )
 
@@ -413,11 +420,11 @@ class ToolFactory(
 
     private fun openUrlTool() = object : JarvisTool {
         override val name = "open_url"
-        override val description = "Baixa e extrai texto legível de uma URL HTTP/HTTPS."
+        override val description = "Baixa e extrai texto legível de uma URL HTTP/HTTPS pública."
         override val riskLevel = PermissionRiskLevel.LEVEL_0_READ
         override val schema = ToolSchema(
             listOf(
-                ToolParamSpec("url", "string", true, "URL completa"),
+                ToolParamSpec("url", "string", true, "URL completa", maxLength = 2048),
             ),
         )
 
@@ -440,11 +447,11 @@ class ToolFactory(
 
     private fun memorySearchTool() = object : JarvisTool {
         override val name = "memory_search"
-        override val description = "Pesquisa memórias persistentes por palavras-chave via FTS4."
+        override val description = "Pesquisa memórias persistentes por palavras-chave via FTS4 (exceto PRIVATE)."
         override val riskLevel = PermissionRiskLevel.LEVEL_0_READ
         override val schema = ToolSchema(
             listOf(
-                ToolParamSpec("query", "string", true, "Consulta FTS4"),
+                ToolParamSpec("query", "string", true, "Consulta FTS4", maxLength = 250),
             ),
         )
 
@@ -469,31 +476,53 @@ class ToolFactory(
 
     private fun memoryCreateTool() = object : JarvisTool {
         override val name = "memory_create"
-        override val description = "Cria uma memória persistente no Room com deduplicação."
+        override val description = "Cria uma memória persistente local no Room (apenas LOCAL_ONLY ou PRIVATE)."
         override val riskLevel = PermissionRiskLevel.LEVEL_1_CONTROLLED_CREATE
         override val schema = ToolSchema(
             listOf(
-                ToolParamSpec("title", "string", true, "Título curto"),
-                ToolParamSpec("content", "string", true, "Conteúdo"),
-                ToolParamSpec("category", "string", false, "PREFERENCES|KNOWLEDGE|PROJECTS|DECISIONS|PERSISTENT_INSTRUCTIONS|SUMMARIES"),
-                ToolParamSpec("scope", "string", false, "LOCAL_ONLY|SHARED|PRIVATE"),
-                ToolParamSpec("tags", "string", false, "Tags separadas por vírgula"),
-                ToolParamSpec("importance", "integer", false, "Importância 1..5"),
+                ToolParamSpec("title", "string", true, "Título curto", maxLength = 200),
+                ToolParamSpec("content", "string", true, "Conteúdo", maxLength = 12_000),
+                ToolParamSpec(
+                    "category",
+                    "string",
+                    false,
+                    "PREFERENCES|KNOWLEDGE|PROJECTS|DECISIONS|PERSISTENT_INSTRUCTIONS|SUMMARIES",
+                    enumValues = MemoryCategory.entries.map { it.name }.toSet(),
+                ),
+                ToolParamSpec(
+                    "scope",
+                    "string",
+                    false,
+                    "LOCAL_ONLY ou PRIVATE (SHARED é bloqueado para criação automática)",
+                    enumValues = MemoryScope.entries.map { it.name }.toSet(),
+                ),
+                ToolParamSpec("tags", "string", false, "Tags separadas por vírgula", maxLength = 300),
+                ToolParamSpec("importance", "integer", false, "Importância 1..5", minInt = 1, maxInt = 5),
             ),
         )
 
         override suspend fun execute(args: JSONObject): ToolExecutionResult {
+            val rawScope = args.optString("scope").trim()
+            if (rawScope == MemoryScope.SHARED.name) {
+                return ToolExecutionResult(
+                    toolName = name,
+                    success = false,
+                    verified = false,
+                    summary = "Criação automática de memória SHARED pelo modelo é bloqueada por política de privacidade. Use LOCAL_ONLY.",
+                    outputData = "",
+                    errorCode = "SHARED_SCOPE_BLOCKED",
+                )
+            }
             val cat = MemoryCategory.entries.firstOrNull { it.name == args.optString("category") }
                 ?: MemoryCategory.KNOWLEDGE
-            val scope = MemoryScope.entries.firstOrNull { it.name == args.optString("scope") }
-                ?: MemoryScope.LOCAL_ONLY
+            val safeScope = if (rawScope == MemoryScope.PRIVATE.name) MemoryScope.PRIVATE else MemoryScope.LOCAL_ONLY
             val id = memoryManager.createMemory(
                 category = cat,
                 title = args.optString("title"),
                 content = args.optString("content"),
-                scope = scope,
+                scope = safeScope,
                 tags = args.optString("tags"),
-                importance = args.optInt("importance", 3),
+                importance = args.optInt("importance", 3).coerceIn(1, 5),
                 source = "agent_tool",
             )
             val saved = memoryManager.getById(id)
@@ -501,7 +530,7 @@ class ToolFactory(
                 toolName = name,
                 success = saved != null,
                 verified = saved != null,
-                summary = "Memória salva (#$id).",
+                summary = "Memória salva (#$id, escopo=${safeScope.name}).",
                 outputData = saved?.globalId ?: id.toString(),
             )
         }
@@ -513,13 +542,25 @@ class ToolFactory(
         override val riskLevel = PermissionRiskLevel.LEVEL_2_MODIFY
         override val schema = ToolSchema(
             listOf(
-                ToolParamSpec("id", "integer", true, "ID numérico da memória"),
-                ToolParamSpec("title", "string", true, "Novo título"),
-                ToolParamSpec("content", "string", true, "Novo conteúdo"),
-                ToolParamSpec("category", "string", false, "Categoria"),
-                ToolParamSpec("scope", "string", false, "Escopo"),
-                ToolParamSpec("tags", "string", false, "Tags"),
-                ToolParamSpec("importance", "integer", false, "Importância"),
+                ToolParamSpec("id", "integer", true, "ID numérico da memória", minInt = 1),
+                ToolParamSpec("title", "string", true, "Novo título", maxLength = 200),
+                ToolParamSpec("content", "string", true, "Novo conteúdo", maxLength = 12_000),
+                ToolParamSpec(
+                    "category",
+                    "string",
+                    false,
+                    "Categoria",
+                    enumValues = MemoryCategory.entries.map { it.name }.toSet(),
+                ),
+                ToolParamSpec(
+                    "scope",
+                    "string",
+                    false,
+                    "Escopo",
+                    enumValues = MemoryScope.entries.map { it.name }.toSet(),
+                ),
+                ToolParamSpec("tags", "string", false, "Tags", maxLength = 300),
+                ToolParamSpec("importance", "integer", false, "Importância 1..5", minInt = 1, maxInt = 5),
             ),
         )
 
@@ -527,16 +568,26 @@ class ToolFactory(
             val id = args.optLong("id", -1L)
             val existing = memoryManager.getById(id)
                 ?: return ToolExecutionResult(name, false, false, "Memória #$id não encontrada.", "", errorCode = "NOT_FOUND")
+            val requestedScope = MemoryScope.entries.firstOrNull { it.name == args.optString("scope") } ?: existing.scope
+            if (existing.scope != MemoryScope.SHARED && requestedScope == MemoryScope.SHARED) {
+                return ToolExecutionResult(
+                    toolName = name,
+                    success = false,
+                    verified = false,
+                    summary = "Promoção de memória local/privada para SHARED pelo modelo bloqueada por segurança.",
+                    outputData = "",
+                    errorCode = "SHARED_SCOPE_BLOCKED",
+                )
+            }
             val cat = MemoryCategory.entries.firstOrNull { it.name == args.optString("category") } ?: existing.category
-            val scope = MemoryScope.entries.firstOrNull { it.name == args.optString("scope") } ?: existing.scope
             memoryManager.updateMemory(
                 id = id,
                 category = cat,
                 title = args.optString("title"),
                 content = args.optString("content"),
-                scope = scope,
+                scope = requestedScope,
                 tags = args.optString("tags", existing.tags),
-                importance = args.optInt("importance", existing.importance),
+                importance = args.optInt("importance", existing.importance).coerceIn(1, 5),
             )
             val updated = memoryManager.getById(id)
             return ToolExecutionResult(
@@ -555,8 +606,8 @@ class ToolFactory(
         override val riskLevel = PermissionRiskLevel.LEVEL_1_CONTROLLED_CREATE
         override val schema = ToolSchema(
             listOf(
-                ToolParamSpec("title", "string", true, "Título da tarefa"),
-                ToolParamSpec("objective", "string", true, "Objetivo"),
+                ToolParamSpec("title", "string", true, "Título da tarefa", maxLength = 200),
+                ToolParamSpec("objective", "string", true, "Objetivo", maxLength = 2000),
             ),
         )
 
@@ -605,6 +656,147 @@ class ToolFactory(
                 }.toString()
                 ToolExecutionResult(name, true, true, "${all.size} tarefas listadas.", arr)
             }
+        }
+    }
+
+    private fun indexSafDocumentTool() = object : JarvisTool {
+        override val name = "index_saf_document"
+        override val description = "Indexa localmente (FTS4 com citações por página/planilha/slide/OCR) um arquivo autorizado via SAF."
+        override val riskLevel = PermissionRiskLevel.LEVEL_1_CONTROLLED_CREATE
+        override val schema = ToolSchema(
+            listOf(
+                ToolParamSpec("treeUri", "string", false, "URI da árvore SAF autorizada"),
+                ToolParamSpec("documentUri", "string", true, "URI do documento SAF a indexar"),
+                ToolParamSpec("forceReindex", "boolean", false, "Forçar reindexação mesmo com mesmo SHA-256"),
+            ),
+        )
+
+        override suspend fun execute(args: JSONObject): ToolExecutionResult {
+            val repo = documentIndexRepository
+                ?: return ToolExecutionResult(name, false, false, "Índice local de documentos não configurado.", "", errorCode = "INDEX_UNAVAILABLE")
+            val tree = resolveTreeUri(args.optString("treeUri"))
+                ?: return ToolExecutionResult(name, false, false, "Nenhuma pasta SAF autorizada.", "", errorCode = "NO_SAF_TREE")
+            val docUri = args.optString("documentUri")
+            return repo.indexSafDocument(tree, docUri, args.optBoolean("forceReindex", false)).fold(
+                onSuccess = { src ->
+                    val json = JSONObject().apply {
+                        put("documentUri", src.documentUri)
+                        put("displayName", src.displayName)
+                        put("formatLabel", src.formatLabel)
+                        put("totalChunks", src.totalChunks)
+                        put("ocrApplied", src.ocrApplied)
+                    }.toString()
+                    ToolExecutionResult(name, true, true, "'${src.displayName}' indexado (${src.totalChunks} trechos).", json)
+                },
+                onFailure = { e ->
+                    ToolExecutionResult(name, false, false, e.message ?: "Falha ao indexar documento.", "", errorCode = "INDEX_FAILED")
+                },
+            )
+        }
+    }
+
+    private fun searchDocumentsTool() = object : JarvisTool {
+        override val name = "search_documents"
+        override val description = "Busca trechos indexados em documentos locais via FTS4 retornando nome e citação de origem."
+        override val riskLevel = PermissionRiskLevel.LEVEL_0_READ
+        override val schema = ToolSchema(
+            listOf(
+                ToolParamSpec("query", "string", true, "Termos para buscar nos documentos indexados", maxLength = 250),
+                ToolParamSpec("documentUri", "string", false, "Filtrar por URI específico (opcional)"),
+                ToolParamSpec("limit", "integer", false, "Máximo de trechos", minInt = 1, maxInt = 30),
+            ),
+        )
+
+        override suspend fun execute(args: JSONObject): ToolExecutionResult {
+            val repo = documentIndexRepository
+                ?: return ToolExecutionResult(name, false, false, "Índice local de documentos não configurado.", "", errorCode = "INDEX_UNAVAILABLE")
+            val hits = repo.searchDocuments(
+                query = args.optString("query"),
+                documentUri = args.optString("documentUri").takeIf { it.isNotBlank() },
+                limit = args.optInt("limit", 12),
+            )
+            val arr = JSONArray().apply {
+                hits.forEach { hit ->
+                    put(JSONObject().apply {
+                        put("documentUri", hit.documentUri)
+                        put("documentName", hit.documentName)
+                        put("citationLabel", hit.citationLabel)
+                        put("chunkIndex", hit.chunkIndex)
+                        put("snippet", hit.snippet)
+                    })
+                }
+            }.toString()
+            return ToolExecutionResult(name, true, true, "${hits.size} trechos encontrados no índice local.", arr)
+        }
+    }
+
+    private fun compareDocumentsTool() = object : JarvisTool {
+        override val name = "compare_documents"
+        override val description = "Compara dois documentos já indexados destacando citações e pontos em comum."
+        override val riskLevel = PermissionRiskLevel.LEVEL_0_READ
+        override val schema = ToolSchema(
+            listOf(
+                ToolParamSpec("documentUriA", "string", true, "URI do primeiro documento indexado"),
+                ToolParamSpec("documentUriB", "string", true, "URI do segundo documento indexado"),
+                ToolParamSpec("topic", "string", false, "Tópico específico para focar a comparação", maxLength = 200),
+            ),
+        )
+
+        override suspend fun execute(args: JSONObject): ToolExecutionResult {
+            val repo = documentIndexRepository
+                ?: return ToolExecutionResult(name, false, false, "Índice local de documentos não configurado.", "", errorCode = "INDEX_UNAVAILABLE")
+            return repo.compareDocuments(
+                documentUriA = args.optString("documentUriA"),
+                documentUriB = args.optString("documentUriB"),
+                topic = args.optString("topic").takeIf { it.isNotBlank() },
+            ).fold(
+                onSuccess = { report ->
+                    ToolExecutionResult(
+                        name,
+                        true,
+                        true,
+                        "Comparação concluída entre '${report.documentAName}' e '${report.documentBName}'.",
+                        report.summaryText,
+                    )
+                },
+                onFailure = { e ->
+                    ToolExecutionResult(name, false, false, e.message ?: "Falha na comparação.", "", errorCode = "COMPARE_FAILED")
+                },
+            )
+        }
+    }
+
+    private fun summarizeDocumentTool() = object : JarvisTool {
+        override val name = "summarize_document"
+        override val description = "Carrega trechos estruturados com citações de um documento indexado para resumo fundamentado."
+        override val riskLevel = PermissionRiskLevel.LEVEL_0_READ
+        override val schema = ToolSchema(
+            listOf(
+                ToolParamSpec("documentUri", "string", true, "URI do documento indexado"),
+                ToolParamSpec("maxChunks", "integer", false, "Quantidade máxima de trechos", minInt = 1, maxInt = 40),
+            ),
+        )
+
+        override suspend fun execute(args: JSONObject): ToolExecutionResult {
+            val repo = documentIndexRepository
+                ?: return ToolExecutionResult(name, false, false, "Índice local de documentos não configurado.", "", errorCode = "INDEX_UNAVAILABLE")
+            return repo.summarizeDocumentStructure(
+                documentUri = args.optString("documentUri"),
+                maxChunks = args.optInt("maxChunks", 12),
+            ).fold(
+                onSuccess = { (src, chunks) ->
+                    val text = buildString {
+                        appendLine("Documento: ${src.displayName} (${src.formatLabel}, ${src.totalChunks} trechos)")
+                        chunks.forEach { ch ->
+                            appendLine("[${ch.citationLabel}] ${ch.content}")
+                        }
+                    }.trim()
+                    ToolExecutionResult(name, true, true, "${chunks.size} trechos carregados para resumo.", text)
+                },
+                onFailure = { e ->
+                    ToolExecutionResult(name, false, false, e.message ?: "Documento não encontrado no índice.", "", errorCode = "SUMMARIZE_FAILED")
+                },
+            )
         }
     }
 }

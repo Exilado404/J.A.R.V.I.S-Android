@@ -15,6 +15,7 @@ import com.example.data.local.entity.SafGrantEntity
 import com.example.data.repository.MemoryRepository
 import com.example.data.repository.SettingsRepository
 import com.example.data.repository.TaskRepository
+import com.example.files.DocumentIndexRepository
 import com.example.files.SafDocumentItem
 import com.example.files.SafFileManager
 import com.example.files.SafGateway
@@ -47,6 +48,7 @@ class ToolRegistryAndSafTest {
     private lateinit var db: JarvisDatabase
     private lateinit var fakeGateway: InMemorySafGateway
     private lateinit var safFileManager: SafFileManager
+    private lateinit var documentIndexRepository: DocumentIndexRepository
     private lateinit var auditLogger: AuditLogger
     private lateinit var permissionManager: PermissionManager
     private lateinit var settingsRepository: SettingsRepository
@@ -62,15 +64,24 @@ class ToolRegistryAndSafTest {
         settingsRepository = SettingsRepository(db.appSettingsDao())
         fakeGateway = InMemorySafGateway()
         safFileManager = SafFileManager(context, db.safGrantDao(), auditLogger, fakeGateway)
+        documentIndexRepository = DocumentIndexRepository(context, db.documentIndexDao(), safFileManager)
         db.safGrantDao().upsert(
             SafGrantEntity("content://tree/jarvis", "JARVIS", true, true, System.currentTimeMillis()),
         )
         permissionManager = PermissionManager(db.pendingApprovalDao()) { safFileManager.countAuthorizedTrees() }
-        val memManager = MemoryManager(MemoryRepository(db.memoryDao(), db.memoryHistoryDao(), db.memoryConflictDao()))
+        val memManager = MemoryManager(
+            MemoryRepository(
+                memoryDao = db.memoryDao(),
+                memoryHistoryDao = db.memoryHistoryDao(),
+                memoryConflictDao = db.memoryConflictDao(),
+                syncTombstoneDao = db.syncTombstoneDao(),
+                database = db,
+            ),
+        )
         val taskManager = TaskManager(TaskRepository(db.taskDao()))
         val searchManager = InternetSearchManager(settingsRepository)
         toolRegistry = ToolRegistry(
-            tools = ToolFactory(safFileManager, searchManager, memManager, taskManager).buildAllTools(),
+            tools = ToolFactory(safFileManager, searchManager, memManager, taskManager, documentIndexRepository).buildAllTools(),
             permissionManager = permissionManager,
             auditLogger = auditLogger,
             settingsRepository = settingsRepository,
@@ -83,34 +94,74 @@ class ToolRegistryAndSafTest {
     }
 
     @Test
-    fun `tool registry registers all 17 tools validates json schema and enforces immutable permission policies`() = runBlocking {
-        assertEquals(17, toolRegistry.listTools().size)
+    fun `tool registry registers all 21 tools validates json schema and enforces immutable permission policies`() = runBlocking {
+        assertEquals(21, toolRegistry.listTools().size)
         assertEquals(PermissionDecision.DENIED_BY_POLICY, permissionManager.evaluateAction(PermissionRiskLevel.LEVEL_4_ADMIN, true))
 
-        // Falha de schema (falta treeUri em create_file)
+        // Falha de schema (parâmetro desconhecido ou obrigatório ausente)
         val schemaErr = toolRegistry.invokeTool("create_file", JSONObject("""{"name":"a.txt"}"""))
         assertFalse(schemaErr.success)
         assertEquals("SCHEMA_VALIDATION_ERROR", schemaErr.errorCode)
 
+        val unknownArgErr = toolRegistry.invokeTool(
+            "create_file",
+            JSONObject("""{"treeUri":"content://tree/jarvis","name":"a.txt","content":"x","extra":1}"""),
+        )
+        assertFalse(unknownArgErr.success)
+        assertEquals("SCHEMA_VALIDATION_ERROR", unknownArgErr.errorCode)
+
+        // Bloqueio automático de criação de memória SHARED pelo modelo
+        val blockedShared = toolRegistry.invokeTool(
+            "memory_create",
+            JSONObject("""{"category":"PROJECTS","title":"T","content":"C","scope":"SHARED"}"""),
+        )
+        assertFalse(blockedShared.success)
+        assertEquals("SHARED_SCOPE_BLOCKED", blockedShared.errorCode)
+
         // Criação controlada via ferramenta + verificação real + auditoria
         val createRes = toolRegistry.invokeTool(
             "create_file",
-            JSONObject("""{"treeUri":"content://tree/jarvis","name":"plano.txt","content":"etapa 1"}"""),
+            JSONObject("""{"treeUri":"content://tree/jarvis","name":"plano.txt","content":"Arquitetura Qwen3.5 Helio G100 com Piper TTS."}"""),
         )
         assertTrue(createRes.success)
         assertTrue(createRes.verified)
 
-        // delete_file exige aprovação humana (LEVEL_3), mesmo se explícito no argumento JSON do LLM
+        val createRes2 = toolRegistry.invokeTool(
+            "create_file",
+            JSONObject("""{"treeUri":"content://tree/jarvis","name":"notas.txt","content":"Arquitetura Helio G100 e banco SQLite Room v4."}"""),
+        )
+        assertTrue(createRes2.success)
+
+        // Indexação, busca FTS4 com citações, resumo e comparação via ferramentas
         val listOut = safFileManager.listFiles("content://tree/jarvis").getOrThrow()
-        val createdUri = listOut.first { it.name == "plano.txt" }.uri
+        val planoUri = listOut.first { it.name == "plano.txt" }.uri
+        val notasUri = listOut.first { it.name == "notas.txt" }.uri
+
+        val idx1 = toolRegistry.invokeTool("index_saf_document", JSONObject("""{"treeUri":"content://tree/jarvis","documentUri":"$planoUri"}"""))
+        val idx2 = toolRegistry.invokeTool("index_saf_document", JSONObject("""{"treeUri":"content://tree/jarvis","documentUri":"$notasUri"}"""))
+        assertTrue(idx1.success && idx2.success)
+
+        val searchDocRes = toolRegistry.invokeTool("search_documents", JSONObject("""{"query":"Piper"}"""))
+        assertTrue(searchDocRes.success)
+        assertTrue(searchDocRes.outputData.contains("plano.txt"))
+
+        val sumRes = toolRegistry.invokeTool("summarize_document", JSONObject("""{"documentUri":"$planoUri"}"""))
+        assertTrue(sumRes.success)
+        assertTrue(sumRes.outputData.contains("Qwen3.5"))
+
+        val cmpRes = toolRegistry.invokeTool("compare_documents", JSONObject("""{"documentUriA":"$planoUri","documentUriB":"$notasUri","topic":"Helio"}"""))
+        assertTrue(cmpRes.success)
+        assertTrue(cmpRes.outputData.contains("plano.txt") && cmpRes.outputData.contains("notas.txt"))
+
+        // delete_file exige aprovação humana (LEVEL_3), mesmo se explícito no argumento JSON do LLM
         val deleteAttempt = toolRegistry.invokeTool(
             "delete_file",
-            JSONObject("""{"treeUri":"content://tree/jarvis","documentUri":"$createdUri"}"""),
+            JSONObject("""{"treeUri":"content://tree/jarvis","documentUri":"$planoUri"}"""),
             explicitUserApproval = false,
         )
         assertFalse(deleteAttempt.success)
         assertNotNull(deleteAttempt.requiresApprovalId)
-        assertNotNull(fakeGateway.findDocument(Uri.parse("content://tree/jarvis"), Uri.parse(createdUri)))
+        assertNotNull(fakeGateway.findDocument(Uri.parse("content://tree/jarvis"), Uri.parse(planoUri)))
     }
 
     @Test

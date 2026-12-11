@@ -3,13 +3,17 @@ package com.example.presentation.files
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.entity.DocumentSourceEntity
 import com.example.data.local.entity.SafGrantEntity
+import com.example.files.DocumentIndexRepository
+import com.example.files.DocumentSearchHit
 import com.example.files.SafDocumentItem
 import com.example.files.SafFileManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -24,6 +28,9 @@ data class FilesUiState(
     val breadcrumbs: List<FolderBreadcrumb> = emptyList(),
     val items: List<SafDocumentItem> = emptyList(),
     val searchQuery: String = "",
+    val indexedSources: Map<String, DocumentSourceEntity> = emptyMap(),
+    val docIndexQuery: String = "",
+    val docSearchHits: List<DocumentSearchHit> = emptyList(),
     val previewFileTitle: String? = null,
     val previewFileContent: String? = null,
     val statusMessage: String? = null,
@@ -33,12 +40,15 @@ data class FilesUiState(
 
 class FilesViewModel(
     private val safFileManager: SafFileManager,
+    private val documentIndexRepository: DocumentIndexRepository? = null,
 ) : ViewModel() {
 
     private val selectedTreeUri = MutableStateFlow<String?>(null)
     private val breadcrumbsFlow = MutableStateFlow<List<FolderBreadcrumb>>(emptyList())
     private val itemsFlow = MutableStateFlow<List<SafDocumentItem>>(emptyList())
     private val searchQueryFlow = MutableStateFlow("")
+    private val docIndexQueryFlow = MutableStateFlow("")
+    private val docSearchHitsFlow = MutableStateFlow<List<DocumentSearchHit>>(emptyList())
     private val previewTitleFlow = MutableStateFlow<String?>(null)
     private val previewContentFlow = MutableStateFlow<String?>(null)
     private val statusMessageFlow = MutableStateFlow<String?>(null)
@@ -56,19 +66,30 @@ class FilesViewModel(
         FilesPartial(trees, active, crumbs, items, query)
     }
 
+    private val indexFlow = combine(
+        documentIndexRepository?.observeIndexedSources() ?: flowOf(emptyList()),
+        docIndexQueryFlow,
+        docSearchHitsFlow,
+    ) { sources, docQuery, hits ->
+        Triple(sources.associateBy { it.documentUri }, docQuery, hits)
+    }
+
     val uiState: StateFlow<FilesUiState> = combine(
         baseFlow,
+        indexFlow,
         previewTitleFlow,
         previewContentFlow,
-        statusMessageFlow,
-        combine(duplicatePromptFlow, busyFlow, ::Pair),
-    ) { partial, prevTitle, prevBody, status, (dupName, busy) ->
+        combine(statusMessageFlow, duplicatePromptFlow, busyFlow, ::Triple),
+    ) { partial, (indexedMap, docQuery, docHits), prevTitle, prevBody, (status, dupName, busy) ->
         FilesUiState(
             authorizedTrees = partial.trees,
             activeTree = partial.active,
             breadcrumbs = partial.crumbs,
             items = partial.items,
             searchQuery = partial.query,
+            indexedSources = indexedMap,
+            docIndexQuery = docQuery,
+            docSearchHits = docHits,
             previewFileTitle = prevTitle,
             previewFileContent = prevBody,
             statusMessage = status,
@@ -159,6 +180,40 @@ class FilesViewModel(
         refreshCurrentFolder()
     }
 
+    fun indexDocument(item: SafDocumentItem) {
+        val repo = documentIndexRepository ?: return
+        val tree = uiState.value.activeTree ?: return
+        if (item.isDirectory) return
+        viewModelScope.launch {
+            busyFlow.value = true
+            repo.indexSafDocument(tree.uri, item.uri, forceReindex = true)
+                .onSuccess { src ->
+                    statusMessageFlow.value = "'${src.displayName}' indexado localmente (${src.totalChunks} trechos, ${src.formatLabel})."
+                    val q = docIndexQueryFlow.value.trim()
+                    if (q.isNotBlank()) {
+                        docSearchHitsFlow.value = repo.searchDocuments(q)
+                    }
+                }
+                .onFailure { err ->
+                    statusMessageFlow.value = "Falha ao indexar '${item.name}': ${err.message}"
+                }
+            busyFlow.value = false
+        }
+    }
+
+    fun searchIndexedDocuments(query: String) {
+        docIndexQueryFlow.value = query
+        val repo = documentIndexRepository ?: return
+        viewModelScope.launch {
+            val trimmed = query.trim()
+            docSearchHitsFlow.value = if (trimmed.isBlank()) {
+                emptyList()
+            } else {
+                repo.searchDocuments(trimmed, limit = 12)
+            }
+        }
+    }
+
     fun readPreview(item: SafDocumentItem) {
         val tree = uiState.value.activeTree ?: return
         viewModelScope.launch {
@@ -232,6 +287,9 @@ class FilesViewModel(
         val tree = uiState.value.activeTree ?: return
         viewModelScope.launch {
             val out = safFileManager.deleteFile(tree.uri, item.uri)
+            if (out.success) {
+                documentIndexRepository?.removeDocumentIndex(item.uri)
+            }
             statusMessageFlow.value = out.message
             refreshCurrentFolder()
         }

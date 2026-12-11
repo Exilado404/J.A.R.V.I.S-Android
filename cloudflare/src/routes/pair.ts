@@ -102,10 +102,18 @@ export async function handlePairConfirm(request: Request, env: Env): Promise<Res
   if (!vaultId || vaultId !== ctx.device.vault_id || !newDeviceId || !edPub || !xPub) {
     return errorResponse('Dados de pareamento inválidos.', 400);
   }
+  try {
+    if (decodeBase64(edPub).length !== 32 || decodeBase64(xPub).length !== 32) {
+      return errorResponse('Chaves públicas Ed25519/X25519 devem ter 32 bytes.', 400);
+    }
+  } catch {
+    return errorResponse('Chaves Base64 inválidas.', 400);
+  }
 
   const now = Date.now();
   try {
     await env.DB.batch([
+      env.DB.prepare('DELETE FROM used_nonces WHERE expires_at > 0 AND expires_at < ?1').bind(now),
       nonceInsertStatement(env, ctx.device.device_id, ctx.nonce),
       // Revalida atomicamente que o solicitante segue OWNER ACTIVE
       env.DB.prepare(

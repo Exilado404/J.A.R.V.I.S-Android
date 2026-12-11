@@ -17,3 +17,10 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+*.part
+*.gguf
+*.apk
+cloudflare/.dev.vars
+cloudflare/.wrangler/
+cloudflare/node_modules/
+

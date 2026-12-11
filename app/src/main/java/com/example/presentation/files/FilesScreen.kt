@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
+import androidx.compose.material.icons.filled.FindInPage
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.NoteAdd
@@ -74,6 +75,8 @@ fun FilesScreen(
     onDuplicateCopy: (SafDocumentItem) -> Unit,
     onDeleteItem: (SafDocumentItem) -> Unit,
     onDismissStatus: () -> Unit,
+    onIndexDocument: (SafDocumentItem) -> Unit = {},
+    onDocIndexQueryChange: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val treePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -169,6 +172,54 @@ fun FilesScreen(
             }
         }
 
+        if (uiState.indexedSources.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = uiState.docIndexQuery,
+                onValueChange = onDocIndexQueryChange,
+                leadingIcon = { Icon(Icons.Filled.FindInPage, contentDescription = null) },
+                placeholder = { Text("Buscar conteúdo em ${uiState.indexedSources.size} doc(s) indexados (FTS4)…") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("saf_doc_index_search_input"),
+            )
+            if (uiState.docSearchHits.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "Trechos encontrados (${uiState.docSearchHits.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        uiState.docSearchHits.take(4).forEach { hit ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    Text(
+                                        "${hit.documentName} • ${hit.citationLabel}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        hit.snippet,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (uiState.activeTree != null) {
             Spacer(Modifier.height(8.dp))
             Row(
@@ -211,6 +262,7 @@ fun FilesScreen(
                 modifier = Modifier.fillMaxSize().testTag("saf_files_list"),
             ) {
                 items(uiState.items, key = { it.uri }) { item ->
+                    val indexedSource = uiState.indexedSources[item.uri]
                     Card(
                         onClick = { if (item.isDirectory) onOpenFolder(item) else onReadPreview(item) },
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
@@ -230,12 +282,23 @@ fun FilesScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(item.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    if (item.isDirectory) "Pasta" else "${item.sizeBytes} bytes",
+                                    buildString {
+                                        append(if (item.isDirectory) "Pasta" else "${item.sizeBytes} bytes")
+                                        if (indexedSource != null) {
+                                            append(" • Indexado (${indexedSource.totalChunks} trechos)")
+                                        }
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (indexedSource != null) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             if (!item.isDirectory) {
+                                IconButton(
+                                    onClick = { onIndexDocument(item) },
+                                    modifier = Modifier.testTag("saf_index_doc_${item.name}"),
+                                ) {
+                                    Icon(Icons.Filled.FindInPage, contentDescription = "Indexar documento (FTS4)")
+                                }
                                 IconButton(onClick = { onDuplicateCopy(item) }) {
                                     Icon(Icons.Filled.ContentCopy, contentDescription = "Copiar arquivo")
                                 }

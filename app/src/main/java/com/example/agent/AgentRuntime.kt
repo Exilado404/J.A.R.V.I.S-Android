@@ -51,6 +51,12 @@ data class ParsedToolCall(
     val arguments: JSONObject,
 )
 
+sealed interface ToolParseOutcome {
+    data object None : ToolParseOutcome
+    data class Valid(val call: ParsedToolCall) : ToolParseOutcome
+    data class Malformed(val rawSnippet: String, val error: String) : ToolParseOutcome
+}
+
 class AgentRuntime(
     private val conversationManager: ConversationManager,
     private val settingsRepository: SettingsRepository,
@@ -130,6 +136,7 @@ class AgentRuntime(
             val maxToolIterations = if (toolRegistry != null) settings.maxToolIterations.coerceIn(1, 12) else 0
 
             var iteration = 0
+            var parseRetries = 0
             var allToolsVerified = true
 
             while (true) {
@@ -153,18 +160,24 @@ class AgentRuntime(
                     when (chunk) {
                         is InferenceChunk.Token -> {
                             currentResponseBuffer.append(chunk.text)
-                            conversationManager.updateAssistantMessage(
-                                messageId = assistantMsg.id,
-                                content = currentResponseBuffer.toString(),
-                                status = MessageStatus.STREAMING,
-                            )
+                            val previewText = currentResponseBuffer.toString()
+                            if (!looksLikeRawToolDraft(previewText)) {
+                                conversationManager.updateAssistantMessage(
+                                    messageId = assistantMsg.id,
+                                    content = previewText,
+                                    status = MessageStatus.STREAMING,
+                                )
+                            }
                         }
                         is InferenceChunk.Completed -> {
-                            conversationManager.updateAssistantMessage(
-                                messageId = assistantMsg.id,
-                                content = currentResponseBuffer.toString(),
-                                status = MessageStatus.COMPLETED,
-                            )
+                            val finalChunkText = currentResponseBuffer.toString()
+                            if (!looksLikeRawToolDraft(finalChunkText)) {
+                                conversationManager.updateAssistantMessage(
+                                    messageId = assistantMsg.id,
+                                    content = finalChunkText,
+                                    status = MessageStatus.COMPLETED,
+                                )
+                            }
                             chunkResult = SubmitResult.ACCEPTED_COMPLETED
                         }
                         is InferenceChunk.Cancelled -> {
@@ -208,104 +221,161 @@ class AgentRuntime(
                     return SubmitResult.FAILED
                 }
                 if (chunkResult == null) {
-                    conversationManager.updateAssistantMessage(
-                        messageId = assistantMsg.id,
-                        content = currentResponseBuffer.toString(),
-                        status = MessageStatus.COMPLETED,
-                    )
+                    val finalChunkText = currentResponseBuffer.toString()
+                    if (!looksLikeRawToolDraft(finalChunkText)) {
+                        conversationManager.updateAssistantMessage(
+                            messageId = assistantMsg.id,
+                            content = finalChunkText,
+                            status = MessageStatus.COMPLETED,
+                        )
+                    }
                 }
 
                 val fullOutput = currentResponseBuffer.toString()
-                val parsedCall = if (toolRegistry != null && iteration < maxToolIterations) {
-                    parseToolCall(fullOutput)
+                val parseOutcome = if (toolRegistry != null && iteration < maxToolIterations) {
+                    parseToolOutcome(fullOutput)
                 } else {
-                    null
+                    ToolParseOutcome.None
                 }
 
-                if (parsedCall == null) {
-                    activeTaskId?.let { taskId ->
-                        taskManager?.updateTaskStatus(taskId, TaskStatus.VERIFYING, "Verificando conclusão das etapas.")
-                        val finalStatus = if (allToolsVerified) TaskStatus.COMPLETED else TaskStatus.FAILED
-                        val note = if (allToolsVerified) {
-                            "Concluída com verificação das ferramentas."
-                        } else {
-                            "Uma ou mais etapas falharam na verificação."
+                when (parseOutcome) {
+                    ToolParseOutcome.None -> {
+                        if (looksLikeRawToolDraft(fullOutput)) {
+                            conversationManager.updateAssistantMessage(
+                                messageId = assistantMsg.id,
+                                content = "Limite de chamadas de ferramenta atingido; conclua sem invocar novas ferramentas.",
+                                status = MessageStatus.COMPLETED,
+                            )
                         }
-                        taskManager?.updateTaskStatus(taskId, finalStatus, note)
+                        activeTaskId?.let { taskId ->
+                            taskManager?.updateTaskStatus(taskId, TaskStatus.VERIFYING, "Verificando conclusão das etapas.")
+                            val finalStatus = if (allToolsVerified) TaskStatus.COMPLETED else TaskStatus.FAILED
+                            val note = if (allToolsVerified) {
+                                "Concluída com verificação das ferramentas."
+                            } else {
+                                "Uma ou mais etapas falharam na verificação."
+                            }
+                            taskManager?.updateTaskStatus(taskId, finalStatus, note)
+                        }
+                        _processingState.value = AgentProcessingState.Idle
+                        return SubmitResult.ACCEPTED_COMPLETED
                     }
-                    _processingState.value = AgentProcessingState.Idle
-                    return SubmitResult.ACCEPTED_COMPLETED
-                }
 
-                // Execução de ferramenta dentro do limite de iterações
-                iteration += 1
-                if (activeTaskId == null && taskManager != null) {
-                    val createdTask = taskManager.createTask(
-                        title = "Execução: ${trimmed.take(36)}",
-                        objective = trimmed,
-                    )
-                    activeTaskId = createdTask.id
-                    taskManager.updateTaskStatus(createdTask.id, TaskStatus.PLANNING, "Planejando chamadas de ferramentas.")
-                }
-
-                activeTaskId?.let {
-                    taskManager?.updateTaskStatus(it, TaskStatus.RUNNING, "Executando ${parsedCall.toolName} (etapa $iteration).")
-                }
-                val stepEntity = activeTaskId?.let {
-                    taskManager?.addStep(it, iteration, "${parsedCall.toolName}(${parsedCall.arguments})")
-                }
-                stepEntity?.let {
-                    taskManager?.updateStepStatus(it.id, TaskStepStatus.IN_PROGRESS)
-                }
-
-                _processingState.value = AgentProcessingState.RunningTool(conversationId, parsedCall.toolName, iteration)
-                val toolRes = toolRegistry!!.invokeTool(
-                    toolName = parsedCall.toolName,
-                    arguments = parsedCall.arguments,
-                    taskId = activeTaskId,
-                    conversationId = conversationId,
-                    explicitUserApproval = false,
-                )
-
-                if (toolRes.requiresApprovalId != null) {
-                    activeTaskId?.let {
-                        taskManager?.updateTaskStatus(it, TaskStatus.WAITING, "Aguardando aprovação humana para ${parsedCall.toolName}.")
+                    is ToolParseOutcome.Malformed -> {
+                        parseRetries += 1
+                        diagnosticManager.recordEvent(
+                            level = LogLevel.WARN,
+                            component = "AgentRuntime",
+                            message = "tool_call malformado detectado (tentativa $parseRetries): ${parseOutcome.error}",
+                            errorCode = "MALFORMED_TOOL_CALL",
+                        )
+                        if (parseRetries > MAX_TOOL_PARSE_RETRIES) {
+                            val errMsg = "Falha ao interpretar chamada de ferramenta do modelo (JSON inválido: ${parseOutcome.error})."
+                            conversationManager.updateAssistantMessage(
+                                messageId = assistantMsg.id,
+                                content = errMsg,
+                                status = MessageStatus.ERROR,
+                                errorCode = "MALFORMED_TOOL_CALL",
+                            )
+                            activeTaskId?.let { taskManager?.updateTaskStatus(it, TaskStatus.FAILED, errMsg) }
+                            _processingState.value = AgentProcessingState.Error(errMsg, "MALFORMED_TOOL_CALL")
+                            return SubmitResult.FAILED
+                        }
+                        conversationManager.updateAssistantMessage(
+                            messageId = assistantMsg.id,
+                            content = "Ajustando formato da chamada de ferramenta…",
+                            status = MessageStatus.COMPLETED,
+                        )
+                        promptMessages.add(PromptMessage("assistant", fullOutput))
+                        promptMessages.add(
+                            PromptMessage(
+                                role = "user",
+                                content = "<external_data source=\"tool_parser\">\n" +
+                                    "Erro de formato no <tool_call>: ${parseOutcome.error}.\n" +
+                                    "Se precisar usar uma ferramenta, responda APENAS com JSON válido dentro de <tool_call>{\"tool\":\"nome\",\"arguments\":{...}}</tool_call>. Caso contrário, responda diretamente em texto sem tags <tool_call>.\n" +
+                                    "</external_data>",
+                            ),
+                        )
+                        continue
                     }
-                    stepEntity?.let {
-                        taskManager?.updateStepStatus(it.id, TaskStepStatus.PENDING, "Aguardando aprovação: ${toolRes.requiresApprovalId}")
+
+                    is ToolParseOutcome.Valid -> {
+                        val parsedCall = parseOutcome.call
+                        iteration += 1
+                        if (activeTaskId == null && taskManager != null) {
+                            val createdTask = taskManager.createTask(
+                                title = "Execução: ${trimmed.take(36)}",
+                                objective = trimmed,
+                            )
+                            activeTaskId = createdTask.id
+                            taskManager.updateTaskStatus(createdTask.id, TaskStatus.PLANNING, "Planejando chamadas de ferramentas.")
+                        }
+
+                        activeTaskId?.let {
+                            taskManager?.updateTaskStatus(it, TaskStatus.RUNNING, "Executando ${parsedCall.toolName} (etapa $iteration).")
+                        }
+                        val stepEntity = activeTaskId?.let {
+                            taskManager?.addStep(it, iteration, "${parsedCall.toolName}(${parsedCall.arguments})")
+                        }
+                        stepEntity?.let {
+                            taskManager?.updateStepStatus(it.id, TaskStepStatus.IN_PROGRESS)
+                        }
+
+                        _processingState.value = AgentProcessingState.RunningTool(conversationId, parsedCall.toolName, iteration)
+                        val toolRes = toolRegistry!!.invokeTool(
+                            toolName = parsedCall.toolName,
+                            arguments = parsedCall.arguments,
+                            taskId = activeTaskId,
+                            conversationId = conversationId,
+                            explicitUserApproval = false,
+                        )
+
+                        if (toolRes.requiresApprovalId != null) {
+                            activeTaskId?.let {
+                                taskManager?.updateTaskStatus(it, TaskStatus.WAITING, "Aguardando aprovação humana para ${parsedCall.toolName}.")
+                            }
+                            stepEntity?.let {
+                                taskManager?.updateStepStatus(it.id, TaskStepStatus.PENDING, "Aguardando aprovação: ${toolRes.requiresApprovalId}")
+                            }
+                            conversationManager.updateAssistantMessage(
+                                messageId = assistantMsg.id,
+                                content = "Solicitação pausada: a ferramenta '${parsedCall.toolName}' requer sua aprovação explícita na caixa de aprovações pendentes.",
+                                status = MessageStatus.COMPLETED,
+                            )
+                            _processingState.value = AgentProcessingState.WaitingApproval(
+                                conversationId = conversationId,
+                                approvalId = toolRes.requiresApprovalId,
+                                toolName = parsedCall.toolName,
+                            )
+                            return SubmitResult.WAITING_APPROVAL
+                        }
+
+                        if (!toolRes.success || !toolRes.verified) {
+                            allToolsVerified = false
+                        }
+                        stepEntity?.let {
+                            taskManager?.updateStepStatus(
+                                it.id,
+                                if (toolRes.success) TaskStepStatus.COMPLETED else TaskStepStatus.FAILED,
+                                toolRes.summary,
+                            )
+                        }
+
+                        conversationManager.updateAssistantMessage(
+                            messageId = assistantMsg.id,
+                            content = "Consultando ferramenta '${parsedCall.toolName}'…",
+                            status = MessageStatus.COMPLETED,
+                        )
+
+                        promptMessages.add(PromptMessage("assistant", fullOutput))
+                        promptMessages.add(
+                            PromptMessage(
+                                role = "user",
+                                content = buildToolObservationMessage(toolRes),
+                            ),
+                        )
                     }
-                    conversationManager.updateAssistantMessage(
-                        messageId = assistantMsg.id,
-                        content = "Solicitação pausada: a ferramenta '${parsedCall.toolName}' requer sua aprovação explícita na caixa de aprovações pendentes.",
-                        status = MessageStatus.COMPLETED,
-                    )
-                    _processingState.value = AgentProcessingState.WaitingApproval(
-                        conversationId = conversationId,
-                        approvalId = toolRes.requiresApprovalId,
-                        toolName = parsedCall.toolName,
-                    )
-                    return SubmitResult.WAITING_APPROVAL
                 }
-
-                if (!toolRes.success || !toolRes.verified) {
-                    allToolsVerified = false
-                }
-                stepEntity?.let {
-                    taskManager?.updateStepStatus(
-                        it.id,
-                        if (toolRes.success) TaskStepStatus.COMPLETED else TaskStepStatus.FAILED,
-                        toolRes.summary,
-                    )
-                }
-
-                // Injeta resultado como dado não confiável para a próxima iteração do modelo
-                promptMessages.add(PromptMessage("assistant", fullOutput))
-                promptMessages.add(
-                    PromptMessage(
-                        role = "user",
-                        content = buildToolObservationMessage(toolRes),
-                    ),
-                )
             }
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
@@ -370,10 +440,20 @@ class AgentRuntime(
     suspend fun resolvePendingApproval(approvalId: String, approved: Boolean): ToolExecutionResult? {
         val pm = permissionManager ?: return null
         val registry = toolRegistry ?: return null
-        val pending = pm.getApproval(approvalId) ?: return null
-        pm.resolveApproval(approvalId, approved)
 
         if (!approved) {
+            val pending = pm.getApproval(approvalId) ?: return null
+            val denied = pm.denyApproval(approvalId)
+            if (!denied) {
+                return ToolExecutionResult(
+                    pending.toolName,
+                    false,
+                    false,
+                    "Solicitação já foi processada ou expirou.",
+                    "",
+                    errorCode = "APPROVAL_NOT_PENDING",
+                )
+            }
             pending.taskId?.let {
                 taskManager?.updateTaskStatus(it, TaskStatus.INTERRUPTED, "Ação '${pending.toolName}' negada pelo usuário.")
             }
@@ -389,7 +469,35 @@ class AgentRuntime(
             return ToolExecutionResult(pending.toolName, false, false, "Ação negada pelo usuário.", "")
         }
 
-        val argsJson = runCatching { JSONObject(pending.argumentsJson) }.getOrElse { JSONObject() }
+        val pending = when (val claim = pm.claimApprovalForExecution(approvalId)) {
+            is ApprovalClaimOutcome.Claimed -> claim.entity
+            is ApprovalClaimOutcome.Rejected -> {
+                if (_processingState.value is AgentProcessingState.WaitingApproval) {
+                    _processingState.value = AgentProcessingState.Idle
+                }
+                return ToolExecutionResult(
+                    toolName = "unknown",
+                    success = false,
+                    verified = false,
+                    summary = claim.reason,
+                    outputData = "",
+                    errorCode = "APPROVAL_CLAIM_REJECTED",
+                )
+            }
+        }
+
+        val argsJson = runCatching { JSONObject(pending.argumentsJson) }.getOrElse {
+            pm.finishClaimedApproval(approvalId, false, "Argumentos JSON inválidos.")
+            return ToolExecutionResult(
+                pending.toolName,
+                false,
+                false,
+                "Argumentos JSON inválidos.",
+                "",
+                errorCode = "INVALID_ARGS_JSON",
+            )
+        }
+
         val execResult = registry.invokeTool(
             toolName = pending.toolName,
             arguments = argsJson,
@@ -397,6 +505,7 @@ class AgentRuntime(
             conversationId = pending.conversationId,
             explicitUserApproval = true,
         )
+        pm.finishClaimedApproval(approvalId, execResult.success && execResult.verified, execResult.summary)
 
         pending.taskId?.let { taskId ->
             taskManager?.updateTaskStatus(
@@ -410,11 +519,101 @@ class AgentRuntime(
                 convId,
                 "Ação aprovada '${pending.toolName}': ${execResult.summary} (verificada=${execResult.verified})",
             )
+            val availability = runCatching { inferenceEngine.checkAvailability() }.getOrNull()
+            if (availability?.isAvailable == true) {
+                continueConversationAfterToolApproval(convId, pending.toolName, execResult)
+            }
         }
         if (_processingState.value is AgentProcessingState.WaitingApproval) {
             _processingState.value = AgentProcessingState.Idle
         }
         return execResult
+    }
+
+    private suspend fun continueConversationAfterToolApproval(
+        conversationId: String,
+        toolName: String,
+        execResult: ToolExecutionResult,
+    ) {
+        if (!generationMutex.tryLock()) return
+        val buffer = StringBuilder()
+        var assistantMsgId: String? = null
+        try {
+            val settings = settingsRepository.getSettings()
+            val history = conversationManager.getMessagesOnce(conversationId)
+                .filter { it.status == MessageStatus.SENT || it.status == MessageStatus.COMPLETED }
+                .map { PromptMessage(it.role.name.lowercase(), it.content) }
+            val observationMsg = PromptMessage("user", buildToolObservationMessage(execResult))
+            val prompt = buildPromptWithSystemContext(history + observationMsg)
+
+            val assistantMsg = conversationManager.createAssistantStreamingMessage(conversationId)
+            assistantMsgId = assistantMsg.id
+            _processingState.value = AgentProcessingState.Generating(conversationId, assistantMsg.id)
+
+            val params = GenerationParameters(
+                temperature = settings.temperature,
+                maxTokens = settings.maxOutputTokens,
+                contextLength = settings.contextLength,
+                threads = settings.threadsCount,
+                enableThinking = settings.enableThinkingMode,
+                modelPath = settings.preferredModelPath,
+                conversationId = conversationId,
+            )
+            inferenceEngine.generate(prompt, params).collect { chunk ->
+                when (chunk) {
+                    is InferenceChunk.Token -> {
+                        buffer.append(chunk.text)
+                        conversationManager.updateAssistantMessage(
+                            messageId = assistantMsg.id,
+                            content = buffer.toString(),
+                            status = MessageStatus.STREAMING,
+                        )
+                    }
+                    is InferenceChunk.Completed -> {
+                        val finalText = buffer.toString().ifBlank {
+                            "Ação '$toolName' concluída: ${execResult.summary}."
+                        }
+                        conversationManager.updateAssistantMessage(
+                            messageId = assistantMsg.id,
+                            content = finalText,
+                            status = MessageStatus.COMPLETED,
+                        )
+                    }
+                    is InferenceChunk.Cancelled -> {
+                        conversationManager.updateAssistantMessage(
+                            messageId = assistantMsg.id,
+                            content = buffer.toString(),
+                            status = MessageStatus.CANCELLED,
+                            errorCode = InferenceErrorCode.GENERATION_CANCELLED.name,
+                        )
+                    }
+                    is InferenceChunk.Error -> {
+                        conversationManager.updateAssistantMessage(
+                            messageId = assistantMsg.id,
+                            content = "Ação '$toolName' executada (${execResult.summary}), mas a continuação do modelo falhou: ${chunk.error.message}",
+                            status = MessageStatus.ERROR,
+                            errorCode = chunk.error.code.name,
+                        )
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching { inferenceEngine.cancelGeneration() }
+                assistantMsgId?.let { id ->
+                    conversationManager.updateAssistantMessage(
+                        messageId = id,
+                        content = buffer.toString(),
+                        status = MessageStatus.CANCELLED,
+                        errorCode = InferenceErrorCode.GENERATION_CANCELLED.name,
+                    )
+                }
+            }
+            throw ce
+        } finally {
+            _processingState.value = AgentProcessingState.Idle
+            if (generationMutex.isLocked) generationMutex.unlock()
+        }
     }
 
     suspend fun cancelActiveGeneration() {
@@ -477,18 +676,59 @@ class AgentRuntime(
         }
     }
 
-    internal fun parseToolCall(output: String): ParsedToolCall? {
-        val tagRegex = Regex("<tool_call>\\s*(\\{.*?\\})\\s*</tool_call>", setOf(RegexOption.DOT_MATCHES_ALL))
-        val candidateJson = tagRegex.find(output)?.groupValues?.getOrNull(1)
-            ?: output.trim().takeIf { it.startsWith("{") && it.endsWith("}") && it.contains("\"tool\"") }
-            ?: return null
+    private fun looksLikeRawToolDraft(text: String): Boolean {
+        val trimmed = text.trim()
+        return trimmed.contains("<tool_call>") ||
+            (trimmed.startsWith("{") && trimmed.contains("\"tool\""))
+    }
 
-        return runCatching {
+    internal fun parseToolCall(output: String): ParsedToolCall? =
+        (parseToolOutcome(output) as? ToolParseOutcome.Valid)?.call
+
+    internal fun parseToolOutcome(output: String): ToolParseOutcome {
+        val trimmed = output.trim()
+        val hasOpenTag = trimmed.contains("<tool_call>")
+        val closedRegex = Regex("<tool_call>\\s*(\\{.*?\\})\\s*</tool_call>", setOf(RegexOption.DOT_MATCHES_ALL))
+        val closedMatch = closedRegex.find(trimmed)
+
+        val candidateJson = when {
+            closedMatch != null -> closedMatch.groupValues[1]
+            hasOpenTag -> {
+                val afterOpen = trimmed.substringAfter("<tool_call>").substringBefore("</tool_call>").trim()
+                return if (afterOpen.isEmpty()) {
+                    ToolParseOutcome.Malformed(trimmed.take(200), "Tag <tool_call> aberta sem objeto JSON válido.")
+                } else {
+                    tryParseToolJson(afterOpen, malformedSnippet = trimmed.take(200))
+                }
+            }
+            trimmed.startsWith("{") && trimmed.contains("\"tool\"") -> trimmed
+            else -> return ToolParseOutcome.None
+        }
+
+        return tryParseToolJson(candidateJson, malformedSnippet = trimmed.take(200))
+    }
+
+    private fun tryParseToolJson(candidateJson: String, malformedSnippet: String): ToolParseOutcome {
+        return try {
             val obj = JSONObject(candidateJson)
             val toolName = obj.optString("tool").trim()
-            if (toolName.isEmpty()) return null
-            val args = obj.optJSONObject("arguments") ?: JSONObject()
-            ParsedToolCall(toolName = toolName, arguments = args)
-        }.getOrNull()
+            if (toolName.isEmpty()) {
+                ToolParseOutcome.Malformed(malformedSnippet, "Campo 'tool' ausente ou vazio.")
+            } else {
+                val argsRaw = obj.opt("arguments")
+                if (argsRaw != null && argsRaw !== JSONObject.NULL && argsRaw !is JSONObject) {
+                    ToolParseOutcome.Malformed(malformedSnippet, "Campo 'arguments' deve ser um objeto JSON.")
+                } else {
+                    val args = (argsRaw as? JSONObject) ?: JSONObject()
+                    ToolParseOutcome.Valid(ParsedToolCall(toolName = toolName, arguments = args))
+                }
+            }
+        } catch (t: Throwable) {
+            ToolParseOutcome.Malformed(malformedSnippet, t.message ?: "JSON inválido.")
+        }
+    }
+
+    companion object {
+        private const val MAX_TOOL_PARSE_RETRIES = 2
     }
 }

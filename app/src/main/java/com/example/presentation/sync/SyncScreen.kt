@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
@@ -79,6 +80,7 @@ fun SyncScreen(
     var peerQrDraft by remember { mutableStateOf("") }
     var sasInputDraft by remember { mutableStateOf("") }
     var confirmRevokeDeviceId by remember { mutableStateOf<String?>(null) }
+    var showQrScanner by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -255,11 +257,22 @@ fun SyncScreen(
                             maxLines = 3,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        FilledTonalButton(
-                            onClick = { onPreparePairQr(peerQrDraft) },
-                            enabled = peerQrDraft.isNotBlank() && uiState.vaultId.isNotBlank() && !uiState.isBusy,
-                        ) {
-                            Text("Validar QR e Conferir SAS")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { showQrScanner = true },
+                                enabled = uiState.vaultId.isNotBlank() && !uiState.isBusy,
+                                modifier = Modifier.testTag("sync_scan_qr_button"),
+                            ) {
+                                Icon(Icons.Filled.QrCodeScanner, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Escanear QR")
+                            }
+                            FilledTonalButton(
+                                onClick = { onPreparePairQr(peerQrDraft) },
+                                enabled = peerQrDraft.isNotBlank() && uiState.vaultId.isNotBlank() && !uiState.isBusy,
+                            ) {
+                                Text("Validar QR e SAS")
+                            }
                         }
                     }
                 }
@@ -371,6 +384,17 @@ fun SyncScreen(
                 TextButton(onClick = { onRevokeDevice(revokeTarget); confirmRevokeDeviceId = null }) { Text("Revogar") }
             },
             dismissButton = { TextButton(onClick = { confirmRevokeDeviceId = null }) { Text("Cancelar") } },
+        )
+    }
+
+    if (showQrScanner) {
+        QrCameraScannerDialog(
+            onQrDecoded = { decoded ->
+                showQrScanner = false
+                peerQrDraft = decoded
+                onPreparePairQr(decoded)
+            },
+            onDismiss = { showQrScanner = false },
         )
     }
 }

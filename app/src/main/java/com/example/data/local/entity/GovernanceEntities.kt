@@ -17,10 +17,13 @@ data class PendingApprovalEntity(
     val toolName: String,
     val riskLevel: String,
     val argumentsJson: String,
+    val argsHash: String = "",
     val summaryPtBr: String,
     val status: ApprovalStatus,
     val createdAt: Long,
+    val expiresAt: Long = 0L,
     val resolvedAt: Long?,
+    val executionSummary: String = "",
 )
 
 @Entity(
@@ -66,4 +69,17 @@ data class SafGrantEntity(
     val canRead: Boolean,
     val canWrite: Boolean,
     val grantedAt: Long,
+)
+
+@Entity(
+    tableName = "sync_tombstones",
+    indices = [
+        Index(value = ["syncState", "deletedAt"]),
+    ],
+)
+data class SyncTombstoneEntity(
+    @PrimaryKey val globalId: String,
+    val memoryVersion: Int,
+    val deletedAt: Long,
+    val syncState: SyncState,
 )

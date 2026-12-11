@@ -7,6 +7,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
@@ -19,8 +20,13 @@ import org.apache.poi.hwpf.extractor.WordExtractor
 import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -31,9 +37,24 @@ data class ExtractedDocumentContent(
     val truncated: Boolean = false,
 )
 
+data class ExtractedDocumentChunk(
+    val citationLabel: String,
+    val text: String,
+)
+
+data class StructuredDocumentExtraction(
+    val formatLabel: String,
+    val chunks: List<ExtractedDocumentChunk>,
+    val fullText: String,
+    val contentSha256: String,
+    val sizeBytes: Long,
+    val ocrApplied: Boolean,
+    val truncated: Boolean = false,
+)
+
 /**
- * Extrator local de documentos e imagens (PDFBox, Apache POI para .doc/.xls/.ppt,
- * parser XML/ZIP para .docx/.xlsx/.pptx, ML Kit OCR para imagens e texto UTF-8).
+ * Extrator local de documentos e imagens com leitura em arquivo temporário/streaming (sem OOM em 6 GB RAM)
+ * e citações estruturadas por página, parágrafo/seção, planilha/célula, slide ou OCR.
  */
 class RichDocumentExtractor(private val context: Context) {
 
@@ -52,7 +73,35 @@ class RichDocumentExtractor(private val context: Context) {
         fileName: String,
         mimeType: String? = null,
         maxChars: Int = 24_000,
-    ): Result<ExtractedDocumentContent> = withContext(Dispatchers.IO) {
+    ): Result<ExtractedDocumentContent> =
+        extractStructuredFromUri(uri, fileName, mimeType, maxChars).map { structured ->
+            ExtractedDocumentContent(
+                text = structured.fullText,
+                formatLabel = structured.formatLabel,
+                truncated = structured.truncated,
+            )
+        }
+
+    suspend fun extractFromStream(
+        inputStream: InputStream,
+        fileName: String,
+        mimeType: String? = null,
+        maxChars: Int = 24_000,
+    ): Result<ExtractedDocumentContent> =
+        extractStructuredFromStream(inputStream, fileName, mimeType, maxChars).map { structured ->
+            ExtractedDocumentContent(
+                text = structured.fullText,
+                formatLabel = structured.formatLabel,
+                truncated = structured.truncated,
+            )
+        }
+
+    suspend fun extractStructuredFromUri(
+        uri: Uri,
+        fileName: String,
+        mimeType: String? = null,
+        maxChars: Int = 120_000,
+    ): Result<StructuredDocumentExtraction> = withContext(Dispatchers.IO) {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val mime = mimeType?.lowercase(Locale.ROOT).orEmpty()
 
@@ -64,117 +113,194 @@ class RichDocumentExtractor(private val context: Context) {
             ?: return@withContext Result.failure(IllegalStateException("Não foi possível abrir o arquivo '$fileName'."))
 
         input.use { stream ->
-            extractFromStream(stream, fileName, mimeType, maxChars)
+            extractStructuredFromStream(stream, fileName, mimeType, maxChars)
         }
     }
 
-    suspend fun extractFromStream(
+    suspend fun extractStructuredFromStream(
         inputStream: InputStream,
         fileName: String,
         mimeType: String? = null,
-        maxChars: Int = 24_000,
-    ): Result<ExtractedDocumentContent> = withContext(Dispatchers.IO) {
+        maxChars: Int = 120_000,
+    ): Result<StructuredDocumentExtraction> = withContext(Dispatchers.IO) {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val mime = mimeType?.lowercase(Locale.ROOT).orEmpty()
+        val tempFile = File.createTempFile("jarvis_doc_", ".tmp", context.cacheDir)
 
-        runCatching {
-            val (rawText, label) = when {
-                ext == "pdf" || mime == "application/pdf" -> extractPdf(inputStream) to "PDF (PDFBox)"
-                ext == "doc" || mime == "application/msword" -> extractLegacyDoc(inputStream) to "Word .doc (POI)"
-                ext == "xls" || mime == "application/vnd.ms-excel" -> extractLegacyXls(inputStream) to "Excel .xls (POI)"
-                ext == "ppt" || mime == "application/vnd.ms-powerpoint" -> extractLegacyPpt(inputStream) to "PowerPoint .ppt (POI)"
-                ext == "docx" || mime.contains("wordprocessingml") -> extractDocx(inputStream) to "Word .docx (OOXML)"
-                ext == "xlsx" || mime.contains("spreadsheetml") -> extractXlsx(inputStream) to "Excel .xlsx (OOXML)"
-                ext == "pptx" || mime.contains("presentationml") -> extractPptx(inputStream) to "PowerPoint .pptx (OOXML)"
-                else -> readUtf8Bounded(inputStream, maxChars * 4) to "Texto UTF-8"
+        try {
+            val (sizeBytes, sha256) = streamToTempFileBounded(inputStream, tempFile, MAX_STREAM_BYTES)
+            val result = when {
+                ext == "pdf" || mime == "application/pdf" ->
+                    extractPdfChunks(tempFile) to "PDF (PDFBox)"
+                ext == "doc" || mime == "application/msword" ->
+                    extractLegacyDocChunks(tempFile) to "Word .doc (POI)"
+                ext == "xls" || mime == "application/vnd.ms-excel" ->
+                    extractLegacyXlsChunks(tempFile) to "Excel .xls (POI)"
+                ext == "ppt" || mime == "application/vnd.ms-powerpoint" ->
+                    extractLegacyPptChunks(tempFile) to "PowerPoint .ppt (POI)"
+                ext == "docx" || mime.contains("wordprocessingml") ->
+                    extractDocxChunks(tempFile) to "Word .docx (OOXML)"
+                ext == "xlsx" || mime.contains("spreadsheetml") ->
+                    extractXlsxChunks(tempFile) to "Excel .xlsx (OOXML)"
+                ext == "pptx" || mime.contains("presentationml") ->
+                    extractPptxChunks(tempFile) to "PowerPoint .pptx (OOXML)"
+                else ->
+                    extractPlainTextChunks(tempFile, maxChars * 2) to "Texto UTF-8"
             }
 
-            val cleaned = rawText.trim()
-            val truncated = cleaned.length > maxChars
-            ExtractedDocumentContent(
-                text = if (truncated) cleaned.take(maxChars) else cleaned,
-                formatLabel = label,
-                truncated = truncated,
+            val (chunks, formatLabel) = result
+            val assembled = buildFullTextFromChunks(chunks)
+            val truncated = assembled.length > maxChars
+            val finalText = if (truncated) assembled.take(maxChars) else assembled
+
+            Result.success(
+                StructuredDocumentExtraction(
+                    formatLabel = formatLabel,
+                    chunks = chunks,
+                    fullText = finalText,
+                    contentSha256 = sha256,
+                    sizeBytes = sizeBytes,
+                    ocrApplied = false,
+                    truncated = truncated,
+                ),
             )
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            tempFile.delete()
         }
     }
 
-    private fun extractPdf(inputStream: InputStream): String {
+    private fun extractPdfChunks(file: File): List<ExtractedDocumentChunk> {
         ensurePdfBoxReady()
-        val bytes = readAllBounded(inputStream, MAX_BINARY_BYTES)
-        PDDocument.load(ByteArrayInputStream(bytes)).use { doc ->
+        PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            val totalPages = doc.numberOfPages.coerceAtLeast(0)
+            if (totalPages == 0) return emptyList()
             val stripper = PDFTextStripper().apply {
                 sortByPosition = true
             }
-            return stripper.getText(doc)
+            val chunks = mutableListOf<ExtractedDocumentChunk>()
+            for (page in 1..totalPages) {
+                stripper.startPage = page
+                stripper.endPage = page
+                val pageText = stripper.getText(doc).trim()
+                if (pageText.isNotEmpty()) {
+                    splitLongText(pageText, "Página $page", chunks)
+                }
+            }
+            return chunks
         }
     }
 
-    private fun extractLegacyDoc(inputStream: InputStream): String {
-        val bytes = readAllBounded(inputStream, MAX_BINARY_BYTES)
-        WordExtractor(ByteArrayInputStream(bytes)).use { extractor ->
-            return extractor.text
-        }
-    }
-
-    private fun extractLegacyXls(inputStream: InputStream): String {
-        val bytes = readAllBounded(inputStream, MAX_BINARY_BYTES)
-        HSSFWorkbook(ByteArrayInputStream(bytes)).use { wb ->
-            ExcelExtractor(wb).use { extractor ->
-                extractor.setFormulasNotResults(false)
-                extractor.setIncludeSheetNames(true)
-                return extractor.text
+    private fun extractLegacyDocChunks(file: File): List<ExtractedDocumentChunk> {
+        FileInputStream(file).use { fis ->
+            WordExtractor(fis).use { extractor ->
+                return chunkParagraphs(extractor.text.trim(), "Seção")
             }
         }
     }
 
-    private fun extractLegacyPpt(inputStream: InputStream): String {
-        val bytes = readAllBounded(inputStream, MAX_BINARY_BYTES)
-        PowerPointExtractor(ByteArrayInputStream(bytes)).use { extractor ->
-            return extractor.getText(true, true)
+    private fun extractLegacyXlsChunks(file: File): List<ExtractedDocumentChunk> {
+        FileInputStream(file).use { fis ->
+            HSSFWorkbook(fis).use { wb ->
+                ExcelExtractor(wb).use { extractor ->
+                    extractor.setFormulasNotResults(false)
+                    extractor.setIncludeSheetNames(true)
+                    return chunkParagraphs(extractor.text.trim(), "Planilha XLS")
+                }
+            }
         }
     }
 
-    private fun extractDocx(inputStream: InputStream): String {
-        val entries = readZipEntries(inputStream, setOf("word/document.xml"))
-        val docXml = entries["word/document.xml"] ?: return ""
-        return extractXmlTextRuns(docXml, paragraphTag = "p", textTag = "t")
+    private fun extractLegacyPptChunks(file: File): List<ExtractedDocumentChunk> {
+        FileInputStream(file).use { fis ->
+            PowerPointExtractor(fis).use { extractor ->
+                return chunkParagraphs(extractor.getText(true, true).trim(), "Slide PPT")
+            }
+        }
     }
 
-    private fun extractPptx(inputStream: InputStream): String {
-        val slides = readZipEntriesMatching(inputStream) { name ->
+    private fun extractDocxChunks(file: File): List<ExtractedDocumentChunk> {
+        val docXml = readZipEntry(file, "word/document.xml") ?: return emptyList()
+        val text = extractXmlTextRuns(docXml, paragraphTag = "p", textTag = "t")
+        return chunkParagraphs(text, "Seção")
+    }
+
+    private fun extractPptxChunks(file: File): List<ExtractedDocumentChunk> {
+        val slides = readZipEntriesMatching(file) { name ->
             name.startsWith("ppt/slides/slide") && name.endsWith(".xml")
         }
-        if (slides.isEmpty()) return ""
-        return slides.entries
+        if (slides.isEmpty()) return emptyList()
+        val chunks = mutableListOf<ExtractedDocumentChunk>()
+        slides.entries
             .sortedBy { extractTrailingNumber(it.key) }
-            .joinToString("\n\n") { (name, xml) ->
+            .forEach { (name, xml) ->
                 val idx = extractTrailingNumber(name)
                 val body = extractXmlTextRuns(xml, paragraphTag = "p", textTag = "t")
-                if (body.isBlank()) "" else "--- Slide $idx ---\n$body"
+                if (body.isNotBlank()) {
+                    splitLongText(body, "Slide $idx", chunks)
+                }
             }
-            .trim()
+        return chunks
     }
 
-    private fun extractXlsx(inputStream: InputStream): String {
-        val entries = readZipEntriesMatching(inputStream) { name ->
+    private fun extractXlsxChunks(file: File): List<ExtractedDocumentChunk> {
+        val entries = readZipEntriesMatching(file) { name ->
             name == "xl/sharedStrings.xml" || (name.startsWith("xl/worksheets/sheet") && name.endsWith(".xml"))
         }
         val sharedStrings = entries["xl/sharedStrings.xml"]?.let(::parseXlsxSharedStrings).orEmpty()
         val sheets = entries.filterKeys { it.startsWith("xl/worksheets/sheet") }
             .entries
             .sortedBy { extractTrailingNumber(it.key) }
-        return sheets.joinToString("\n\n") { (name, xml) ->
-            val idx = extractTrailingNumber(name)
-            val rowsText = parseXlsxSheet(xml, sharedStrings)
-            if (rowsText.isBlank()) "" else "--- Planilha $idx ---\n$rowsText"
+        val chunks = mutableListOf<ExtractedDocumentChunk>()
+        sheets.forEach { (name, xml) ->
+            val sheetIdx = extractTrailingNumber(name)
+            val sheetRows = parseXlsxSheetRows(xml, sharedStrings)
+            if (sheetRows.isEmpty()) return@forEach
+            sheetRows.chunked(25).forEach { group ->
+                val firstRef = group.first().firstCellRef
+                val lastRef = group.last().lastCellRef
+                val label = if (firstRef.isNotBlank() && lastRef.isNotBlank()) {
+                    "Planilha $sheetIdx ($firstRef–$lastRef)"
+                } else {
+                    "Planilha $sheetIdx"
+                }
+                val content = group.joinToString("\n") { it.lineText }
+                chunks.add(ExtractedDocumentChunk(citationLabel = label, text = content))
+            }
+        }
+        return chunks
+    }
+
+    private fun extractPlainTextChunks(file: File, maxBytes: Int): List<ExtractedDocumentChunk> {
+        val text = FileInputStream(file).use { stream ->
+            readUtf8Bounded(stream, maxBytes)
         }.trim()
+        if (text.isEmpty()) return emptyList()
+        return chunkParagraphs(text, "Seção")
     }
 
     private suspend fun extractOcrFromImageUri(
         uri: Uri,
         maxChars: Int,
-    ): Result<ExtractedDocumentContent> = runCatching {
+    ): Result<StructuredDocumentExtraction> = runCatching {
+        val sha = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val md = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(16 * 1024)
+                var size = 0L
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    if (n > 0) {
+                        md.update(buf, 0, n)
+                        size += n
+                    }
+                }
+                md.digest().joinToString("") { "%02x".format(it) } to size
+            }
+        }.getOrNull() ?: ("" to 0L)
+
         val image = InputImage.fromFilePath(context, uri)
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         try {
@@ -192,13 +318,97 @@ class RichDocumentExtractor(private val context: Context) {
             }
             val raw = result.text.trim()
             val truncated = raw.length > maxChars
-            ExtractedDocumentContent(
-                text = if (truncated) raw.take(maxChars) else raw,
+            val finalText = if (truncated) raw.take(maxChars) else raw
+            val chunks = if (finalText.isBlank()) {
+                emptyList()
+            } else {
+                chunkParagraphs(finalText, "OCR Bloco")
+            }
+            StructuredDocumentExtraction(
                 formatLabel = "OCR Imagem (ML Kit)",
+                chunks = chunks,
+                fullText = finalText,
+                contentSha256 = sha.first,
+                sizeBytes = sha.second,
+                ocrApplied = true,
                 truncated = truncated,
             )
         } finally {
             runCatching { recognizer.close() }
+        }
+    }
+
+    private fun buildFullTextFromChunks(chunks: List<ExtractedDocumentChunk>): String {
+        if (chunks.isEmpty()) return ""
+        if (chunks.size == 1 && !chunks.first().citationLabel.startsWith("Slide") && !chunks.first().citationLabel.startsWith("Planilha")) {
+            return chunks.first().text
+        }
+        return chunks.joinToString("\n\n") { chunk ->
+            val header = chunk.citationLabel
+            if (header.startsWith("Slide ") || header.startsWith("Planilha ")) {
+                "--- $header ---\n${chunk.text}"
+            } else {
+                chunk.text
+            }
+        }.trim()
+    }
+
+    private fun chunkParagraphs(text: String, prefix: String, targetChunkChars: Int = 900): List<ExtractedDocumentChunk> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return emptyList()
+        if (clean.length <= targetChunkChars) {
+            return listOf(ExtractedDocumentChunk("$prefix 1", clean))
+        }
+        val chunks = mutableListOf<ExtractedDocumentChunk>()
+        val current = StringBuilder()
+        var index = 1
+        for (line in clean.lines()) {
+            if (current.isNotEmpty() && current.length + line.length + 1 > targetChunkChars) {
+                chunks.add(ExtractedDocumentChunk("$prefix $index", current.toString().trim()))
+                current.clear()
+                index += 1
+            }
+            if (line.length > targetChunkChars) {
+                if (current.isNotEmpty()) {
+                    chunks.add(ExtractedDocumentChunk("$prefix $index", current.toString().trim()))
+                    current.clear()
+                    index += 1
+                }
+                splitLongText(line, "$prefix $index", chunks, targetChunkChars)
+                index += 1
+            } else {
+                if (current.isNotEmpty()) current.append('\n')
+                current.append(line)
+            }
+        }
+        if (current.isNotBlank()) {
+            chunks.add(ExtractedDocumentChunk("$prefix $index", current.toString().trim()))
+        }
+        return chunks
+    }
+
+    private fun splitLongText(
+        text: String,
+        citationLabel: String,
+        out: MutableList<ExtractedDocumentChunk>,
+        maxChunkChars: Int = 1000,
+    ) {
+        val trimmed = text.trim()
+        if (trimmed.length <= maxChunkChars) {
+            out.add(ExtractedDocumentChunk(citationLabel, trimmed))
+            return
+        }
+        var offset = 0
+        var part = 1
+        while (offset < trimmed.length) {
+            val end = minOf(trimmed.length, offset + maxChunkChars)
+            val slice = trimmed.substring(offset, end).trim()
+            if (slice.isNotEmpty()) {
+                val label = if (offset == 0 && end == trimmed.length) citationLabel else "$citationLabel (parte $part)"
+                out.add(ExtractedDocumentChunk(label, slice))
+                part += 1
+            }
+            offset = end
         }
     }
 
@@ -264,12 +474,21 @@ class RichDocumentExtractor(private val context: Context) {
         return list
     }
 
-    private fun parseXlsxSheet(xmlBytes: ByteArray, sharedStrings: List<String>): String {
+    private data class XlsxRowLine(
+        val firstCellRef: String,
+        val lastCellRef: String,
+        val lineText: String,
+    )
+
+    private fun parseXlsxSheetRows(xmlBytes: ByteArray, sharedStrings: List<String>): List<XlsxRowLine> {
         val parser = Xml.newPullParser()
         parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
         parser.setInput(ByteArrayInputStream(xmlBytes), Charsets.UTF_8.name())
-        val lines = mutableListOf<String>()
+        val lines = mutableListOf<XlsxRowLine>()
         var rowCells = mutableListOf<String>()
+        var firstRef = ""
+        var lastRef = ""
+        var currentRef = ""
         var cellType = ""
         var cellValue = StringBuilder()
         var inValue = false
@@ -277,9 +496,14 @@ class RichDocumentExtractor(private val context: Context) {
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
                 XmlPullParser.START_TAG -> when (parser.name) {
-                    "row" -> rowCells = mutableListOf()
+                    "row" -> {
+                        rowCells = mutableListOf()
+                        firstRef = ""
+                        lastRef = ""
+                    }
                     "c" -> {
                         cellType = parser.getAttributeValue(null, "t").orEmpty()
+                        currentRef = parser.getAttributeValue(null, "r").orEmpty()
                         cellValue = StringBuilder()
                     }
                     "v", "t" -> inValue = true
@@ -294,47 +518,69 @@ class RichDocumentExtractor(private val context: Context) {
                         } else {
                             raw
                         }
-                        if (resolved.isNotEmpty()) rowCells.add(resolved)
+                        if (resolved.isNotEmpty()) {
+                            rowCells.add(resolved)
+                            if (firstRef.isEmpty() && currentRef.isNotEmpty()) firstRef = currentRef
+                            if (currentRef.isNotEmpty()) lastRef = currentRef
+                        }
                     }
                     "row" -> {
-                        if (rowCells.isNotEmpty()) lines.add(rowCells.joinToString(" | "))
+                        if (rowCells.isNotEmpty()) {
+                            lines.add(XlsxRowLine(firstRef, lastRef, rowCells.joinToString(" | ")))
+                        }
                     }
                 }
             }
             event = parser.next()
         }
-        return lines.joinToString("\n")
+        return lines
     }
 
-    private fun readZipEntries(inputStream: InputStream, wanted: Set<String>): Map<String, ByteArray> =
-        readZipEntriesMatching(inputStream) { it in wanted }
+    private fun readZipEntry(file: File, entryName: String): ByteArray? =
+        readZipEntriesMatching(file) { it == entryName }[entryName]
 
     private fun readZipEntriesMatching(
-        inputStream: InputStream,
+        file: File,
         predicate: (String) -> Boolean,
     ): Map<String, ByteArray> {
-        val bytes = readAllBounded(inputStream, MAX_BINARY_BYTES)
         val result = linkedMapOf<String, ByteArray>()
-        ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
+        ZipFile(file).use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
                 if (!entry.isDirectory && predicate(entry.name)) {
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    while (total < MAX_ZIP_ENTRY_BYTES) {
-                        val n = zis.read(buf, 0, minOf(buf.size, MAX_ZIP_ENTRY_BYTES - total))
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        total += n
+                    zip.getInputStream(entry).use { entryStream ->
+                        result[entry.name] = readAllBounded(entryStream, MAX_ZIP_ENTRY_BYTES)
                     }
-                    result[entry.name] = out.toByteArray()
                 }
-                zis.closeEntry()
-                entry = zis.nextEntry
             }
         }
         return result
+    }
+
+    private fun streamToTempFileBounded(
+        inputStream: InputStream,
+        tempFile: File,
+        maxBytes: Long,
+    ): Pair<Long, String> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        FileOutputStream(tempFile).use { out ->
+            while (total < maxBytes) {
+                val toRead = minOf(buf.size.toLong(), maxBytes - total).toInt()
+                val n = inputStream.read(buf, 0, toRead)
+                if (n < 0) break
+                if (n > 0) {
+                    out.write(buf, 0, n)
+                    digest.update(buf, 0, n)
+                    total += n
+                }
+            }
+            out.flush()
+        }
+        val sha = digest.digest().joinToString("") { "%02x".format(it) }
+        return total to sha
     }
 
     private fun readUtf8Bounded(inputStream: InputStream, maxBytes: Int): String {
@@ -367,8 +613,8 @@ class RichDocumentExtractor(private val context: Context) {
         Regex("(\\d+)\\.xml$").find(name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
 
     companion object {
-        private const val MAX_BINARY_BYTES = 24 * 1024 * 1024 // 24 MB
-        private const val MAX_ZIP_ENTRY_BYTES = 8 * 1024 * 1024 // 8 MB
+        private const val MAX_STREAM_BYTES = 48L * 1024L * 1024L // 48 MB temp file cap
+        private const val MAX_ZIP_ENTRY_BYTES = 8 * 1024 * 1024 // 8 MB per XML entry
 
         fun isRichOrImageDocument(fileName: String, mimeType: String?): Boolean {
             val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)

@@ -2,12 +2,20 @@ package com.example.search
 
 import com.example.data.local.entity.SearchProviderType
 import com.example.data.repository.SettingsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
@@ -37,13 +45,19 @@ data class FetchedWebPage(
     val errorMessage: String? = null,
 )
 
+class SsrfBlockedException(message: String) : SecurityException(message)
+
 class InternetSearchManager(
     private val settingsRepository: SettingsRepository,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
-        .followRedirects(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build(),
+    private val dnsResolver: (String) -> List<InetAddress> = { host ->
+        InetAddress.getAllByName(host).toList()
+    },
 ) {
     suspend fun search(
         query: String,
@@ -95,8 +109,8 @@ class InternetSearchManager(
             )
         }
 
-        val parsedUrl = rawUrl.trim().toHttpUrlOrNull()
-        if (parsedUrl == null || (parsedUrl.scheme != "https" && parsedUrl.scheme != "http")) {
+        val initialUrl = rawUrl.trim().toHttpUrlOrNull()
+        if (initialUrl == null || (initialUrl.scheme != "https" && initialUrl.scheme != "http")) {
             return@withContext FetchedWebPage(
                 success = false,
                 url = rawUrl,
@@ -108,36 +122,107 @@ class InternetSearchManager(
         }
 
         try {
-            val req = Request.Builder()
-                .url(parsedUrl)
-                .header("User-Agent", USER_AGENT)
-                .get()
-                .build()
-            client.newCall(req).execute().use { resp ->
-                val code = resp.code
-                if (!resp.isSuccessful) {
-                    return@withContext FetchedWebPage(
-                        success = false,
-                        url = resp.request.url.toString(),
-                        statusCode = code,
-                        title = null,
-                        textContent = "",
-                        errorMessage = "Erro HTTP $code ao acessar ${parsedUrl.host}.",
+            var currentUrl: HttpUrl = initialUrl
+            var hops = 0
+            while (true) {
+                val pinnedAddrs = validatePublicHttpUrlAndResolve(currentUrl)
+                val pinnedClient = buildPinnedSafeClient(currentUrl.host, pinnedAddrs)
+                val req = Request.Builder()
+                    .url(currentUrl)
+                    .header("User-Agent", USER_AGENT)
+                    .get()
+                    .build()
+
+                val outcome = pinnedClient.newCall(req).execute().use { resp ->
+                    if (resp.code in 300..399) {
+                        val location = resp.header("Location")
+                        if (location.isNullOrBlank()) {
+                            return@use RedirectOrPage.Page(
+                                FetchedWebPage(
+                                    success = false,
+                                    url = currentUrl.toString(),
+                                    statusCode = resp.code,
+                                    title = null,
+                                    textContent = "",
+                                    errorMessage = "Redirecionamento HTTP ${resp.code} sem cabeçalho Location.",
+                                ),
+                            )
+                        }
+                        val nextUrl = currentUrl.resolve(location)
+                            ?: return@use RedirectOrPage.Page(
+                                FetchedWebPage(
+                                    success = false,
+                                    url = currentUrl.toString(),
+                                    statusCode = resp.code,
+                                    title = null,
+                                    textContent = "",
+                                    errorMessage = "Redirecionamento para URL inválida bloqueado.",
+                                ),
+                            )
+                        return@use RedirectOrPage.Redirect(nextUrl)
+                    }
+
+                    val code = resp.code
+                    if (!resp.isSuccessful) {
+                        return@use RedirectOrPage.Page(
+                            FetchedWebPage(
+                                success = false,
+                                url = currentUrl.toString(),
+                                statusCode = code,
+                                title = null,
+                                textContent = "",
+                                errorMessage = "Erro HTTP $code ao acessar ${currentUrl.host}.",
+                            ),
+                        )
+                    }
+
+                    val (rawBody, byteTruncated) = readBoundedUtf8(resp.body, MAX_WEB_BODY_BYTES)
+                    val title = extractHtmlTitle(rawBody)
+                    val cleanText = stripHtmlToPlainText(rawBody)
+                    val truncated = byteTruncated || cleanText.length > maxChars
+                    RedirectOrPage.Page(
+                        FetchedWebPage(
+                            success = true,
+                            url = currentUrl.toString(),
+                            statusCode = code,
+                            title = title,
+                            textContent = cleanText.take(maxChars),
+                            truncated = truncated,
+                        ),
                     )
                 }
-                val rawBody = resp.body?.string()?.take(512_000).orEmpty()
-                val title = extractHtmlTitle(rawBody)
-                val cleanText = stripHtmlToPlainText(rawBody)
-                val truncated = cleanText.length > maxChars
-                FetchedWebPage(
-                    success = true,
-                    url = resp.request.url.toString(),
-                    statusCode = code,
-                    title = title,
-                    textContent = cleanText.take(maxChars),
-                    truncated = truncated,
-                )
+
+                when (outcome) {
+                    is RedirectOrPage.Page -> return@withContext outcome.page
+                    is RedirectOrPage.Redirect -> {
+                        hops += 1
+                        if (hops > MAX_REDIRECT_HOPS) {
+                            return@withContext FetchedWebPage(
+                                success = false,
+                                url = outcome.nextUrl.toString(),
+                                statusCode = null,
+                                title = null,
+                                textContent = "",
+                                errorMessage = "Muitos redirecionamentos (máximo $MAX_REDIRECT_HOPS).",
+                            )
+                        }
+                        currentUrl = outcome.nextUrl
+                    }
+                }
             }
+            @Suppress("UNREACHABLE_CODE")
+            error("Unreachable")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ssrf: SsrfBlockedException) {
+            FetchedWebPage(
+                success = false,
+                url = rawUrl,
+                statusCode = null,
+                title = null,
+                textContent = "",
+                errorMessage = ssrf.message ?: "Destino bloqueado pela proteção anti-SSRF.",
+            )
         } catch (_: UnknownHostException) {
             FetchedWebPage(
                 success = false,
@@ -145,7 +230,7 @@ class InternetSearchManager(
                 statusCode = null,
                 title = null,
                 textContent = "",
-                errorMessage = "Sem conexão ou falha DNS ao resolver ${parsedUrl.host}.",
+                errorMessage = "Sem conexão ou falha DNS ao resolver ${initialUrl.host}.",
             )
         } catch (_: SocketTimeoutException) {
             FetchedWebPage(
@@ -154,7 +239,7 @@ class InternetSearchManager(
                 statusCode = null,
                 title = null,
                 textContent = "",
-                errorMessage = "Tempo esgotado ao carregar ${parsedUrl.host}.",
+                errorMessage = "Tempo esgotado ao carregar ${initialUrl.host}.",
             )
         } catch (t: Throwable) {
             FetchedWebPage(
@@ -166,6 +251,82 @@ class InternetSearchManager(
                 errorMessage = "Erro de rede: ${t.message ?: t::class.java.simpleName}",
             )
         }
+    }
+
+    internal fun validatePublicHttpUrlAndResolve(url: HttpUrl): List<InetAddress> {
+        if (url.scheme != "https" && url.scheme != "http") {
+            throw SsrfBlockedException("Esquema não permitido (${url.scheme}). Apenas HTTP/HTTPS públicos são aceitos.")
+        }
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) {
+            throw SsrfBlockedException("Credenciais embutidas na URL são bloqueadas por segurança.")
+        }
+        val host = url.host.trim().lowercase()
+        if (host.isBlank() || host == "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+            throw SsrfBlockedException("Host local/interno bloqueado pela política anti-SSRF ($host).")
+        }
+        val resolved = try {
+            dnsResolver(host)
+        } catch (e: UnknownHostException) {
+            throw e
+        } catch (t: Throwable) {
+            throw UnknownHostException("Falha DNS em $host: ${t.message}")
+        }
+        if (resolved.isEmpty()) {
+            throw UnknownHostException("Nenhum endereço retornado pelo DNS para $host")
+        }
+        resolved.forEach { addr ->
+            if (!isPublicRoamableAddress(addr)) {
+                throw SsrfBlockedException(
+                    "Acesso bloqueado: '$host' resolve para endereço privado, loopback ou reservado (${addr.hostAddress}).",
+                )
+            }
+        }
+        return resolved
+    }
+
+    private fun buildPinnedSafeClient(expectedHost: String, pinnedAddrs: List<InetAddress>): OkHttpClient {
+        val safeDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                return if (hostname.equals(expectedHost, ignoreCase = true)) {
+                    pinnedAddrs
+                } else {
+                    val extra = dnsResolver(hostname)
+                    extra.forEach { addr ->
+                        if (!isPublicRoamableAddress(addr)) {
+                            throw SsrfBlockedException("DNS rebinding bloqueado para $hostname (${addr.hostAddress}).")
+                        }
+                    }
+                    extra
+                }
+            }
+        }
+        return client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(safeDns)
+            .build()
+    }
+
+    private fun readBoundedUtf8(body: ResponseBody?, maxBytes: Int): Pair<String, Boolean> {
+        if (body == null) return "" to false
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var truncated = false
+        body.byteStream().use { input ->
+            while (out.size() < maxBytes) {
+                val toRead = minOf(buf.size, maxBytes - out.size() + 1)
+                val n = input.read(buf, 0, toRead)
+                if (n < 0) break
+                val allowed = minOf(n, maxBytes - out.size())
+                if (allowed > 0) out.write(buf, 0, allowed)
+                if (n > allowed || out.size() >= maxBytes) {
+                    val peek = if (n > allowed) 1 else input.read()
+                    if (peek >= 0) truncated = true
+                    break
+                }
+            }
+        }
+        return out.toString(Charsets.UTF_8.name()) to truncated
     }
 
     private fun searchSearxng(
@@ -189,13 +350,15 @@ class InternetSearchManager(
             .build()
 
         return try {
+            val pinned = validatePublicHttpUrlAndResolve(searchUrl)
+            val safeClient = buildPinnedSafeClient(searchUrl.host, pinned)
             val req = Request.Builder()
                 .url(searchUrl)
                 .header("User-Agent", USER_AGENT)
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            client.newCall(req).execute().use { resp ->
+            safeClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     return InternetSearchResponse(
                         success = false,
@@ -204,7 +367,8 @@ class InternetSearchManager(
                         errorMessage = "SearXNG retornou HTTP ${resp.code}.",
                     )
                 }
-                val json = JSONObject(resp.body?.string().orEmpty())
+                val (raw, _) = readBoundedUtf8(resp.body, MAX_WEB_BODY_BYTES)
+                val json = JSONObject(raw)
                 val arr = json.optJSONArray("results")
                 val list = mutableListOf<SearchResultItem>()
                 if (arr != null) {
@@ -232,6 +396,15 @@ class InternetSearchManager(
                     results = list,
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ssrf: SsrfBlockedException) {
+            InternetSearchResponse(
+                success = false,
+                providerUsed = SearchProviderType.SEARXNG,
+                query = query,
+                errorMessage = ssrf.message ?: "Instância SearXNG bloqueada pela política anti-SSRF.",
+            )
         } catch (t: Throwable) {
             InternetSearchResponse(
                 success = false,
@@ -250,12 +423,14 @@ class InternetSearchManager(
             .addQueryParameter("q", query)
             .build()
         return try {
+            val pinned = validatePublicHttpUrlAndResolve(htmlUrl)
+            val safeClient = buildPinnedSafeClient(htmlUrl.host, pinned)
             val req = Request.Builder()
                 .url(htmlUrl)
                 .header("User-Agent", USER_AGENT)
                 .get()
                 .build()
-            client.newCall(req).execute().use { resp ->
+            safeClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     return InternetSearchResponse(
                         success = false,
@@ -264,7 +439,7 @@ class InternetSearchManager(
                         errorMessage = "DuckDuckGo retornou HTTP ${resp.code}.",
                     )
                 }
-                val html = resp.body?.string().orEmpty()
+                val (html, _) = readBoundedUtf8(resp.body, MAX_WEB_BODY_BYTES)
                 val parsed = parseDuckDuckGoHtml(html, maxResults)
                 if (parsed.isNotEmpty()) {
                     return InternetSearchResponse(
@@ -274,7 +449,6 @@ class InternetSearchManager(
                         results = parsed,
                     )
                 }
-                // Fallback para Instant Answer API oficial sem chave se HTML vier sem links orgânicos
                 val iaResults = queryDuckDuckGoInstantAnswer(query, maxResults)
                 InternetSearchResponse(
                     success = true,
@@ -283,6 +457,8 @@ class InternetSearchManager(
                     results = iaResults,
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: UnknownHostException) {
             InternetSearchResponse(
                 success = false,
@@ -313,11 +489,14 @@ class InternetSearchManager(
             .addQueryParameter("format", "json")
             .addQueryParameter("no_html", "1")
             .build()
-        return runCatching {
+        return try {
+            val pinned = validatePublicHttpUrlAndResolve(url)
+            val safeClient = buildPinnedSafeClient(url.host, pinned)
             val req = Request.Builder().url(url).header("User-Agent", USER_AGENT).get().build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching emptyList()
-                val json = JSONObject(resp.body?.string().orEmpty())
+            safeClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val (raw, _) = readBoundedUtf8(resp.body, MAX_WEB_BODY_BYTES)
+                val json = JSONObject(raw)
                 val items = mutableListOf<SearchResultItem>()
                 val absText = json.optString("AbstractText")
                 val absUrl = json.optString("AbstractURL")
@@ -346,7 +525,11 @@ class InternetSearchManager(
                 }
                 items
             }
-        }.getOrDefault(emptyList())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     internal fun parseDuckDuckGoHtml(html: String, maxResults: Int): List<SearchResultItem> {
@@ -415,7 +598,68 @@ class InternetSearchManager(
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
 
+    private sealed interface RedirectOrPage {
+        data class Redirect(val nextUrl: HttpUrl) : RedirectOrPage
+        data class Page(val page: FetchedWebPage) : RedirectOrPage
+    }
+
     companion object {
         private const val USER_AGENT = "JARVIS-Android/1.0 (+local-assistant)"
+        private const val MAX_WEB_BODY_BYTES = 512 * 1024
+        private const val MAX_REDIRECT_HOPS = 5
+
+        fun isPublicRoamableAddress(addr: InetAddress): Boolean {
+            if (addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return false
+            }
+            val bytes = addr.address
+            return when (addr) {
+                is Inet4Address -> isPublicIpv4(bytes)
+                is Inet6Address -> isPublicIpv6(bytes)
+                else -> false
+            }
+        }
+
+        private fun isPublicIpv4(b: ByteArray): Boolean {
+            if (b.size != 4) return false
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            if (b0 == 0) return false // 0.0.0.0/8
+            if (b0 == 10) return false // 10.0.0.0/8
+            if (b0 == 100 && b1 in 64..127) return false // 100.64.0.0/10 CGNAT
+            if (b0 == 127) return false // 127.0.0.0/8 loopback
+            if (b0 == 169 && b1 == 254) return false // 169.254.0.0/16 link-local / metadata
+            if (b0 == 172 && b1 in 16..31) return false // 172.16.0.0/12
+            if (b0 == 192 && b1 == 168) return false // 192.168.0.0/16
+            if (b0 == 192 && b1 == 0 && ((b[2].toInt() and 0xFF) == 0 || (b[2].toInt() and 0xFF) == 2)) return false
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return false // benchmark 198.18.0.0/15
+            if (b0 >= 224) return false // multicast/reserved
+            return true
+        }
+
+        private fun isPublicIpv6(b: ByteArray): Boolean {
+            if (b.size != 16) return false
+            val first = b[0].toInt() and 0xFF
+            val second = b[1].toInt() and 0xFF
+            // Unique local addresses fc00::/7
+            if ((first and 0xFE) == 0xFC) return false
+            // Link-local fe80::/10
+            if (first == 0xFE && (second and 0xC0) == 0x80) return false
+            // Multicast ff00::/8
+            if (first == 0xFF) return false
+            // IPv4-mapped ::ffff:a.b.c.d
+            val isV4Mapped = (0 until 10).all { b[it].toInt() == 0 } &&
+                (b[10].toInt() and 0xFF) == 0xFF &&
+                (b[11].toInt() and 0xFF) == 0xFF
+            if (isV4Mapped) {
+                return isPublicIpv4(b.copyOfRange(12, 16))
+            }
+            return true
+        }
     }
 }

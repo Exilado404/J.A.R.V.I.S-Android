@@ -8,6 +8,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +22,7 @@ import kotlinx.coroutines.withContext
 import org.nehuatl.llamacpp.LlamaAndroid
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 interface NativeLlamaBridge {
     fun probeNativeSupport(): EngineAvailability
@@ -140,6 +142,7 @@ class LlamaCppInferenceEngine(
     private var activeArchitecture: String? = null
     private var supportsThinking: Boolean = false
     private val cancelRequested = AtomicBoolean(false)
+    private val activeGenerations = AtomicInteger(0)
 
     @Volatile
     private var tokenListener: ((String) -> Unit)? = null
@@ -224,6 +227,20 @@ class LlamaCppInferenceEngine(
                 )
                 updateDiagnostics(state = EngineState.ERROR, isNativeLoaded = true, lastError = err)
                 return@withContext Result.failure(IllegalArgumentException(err.message))
+            }
+
+            if (activeGenerations.get() > 0) {
+                cancelGeneration()
+                var waitedMs = 0L
+                while (activeGenerations.get() > 0 && waitedMs < UNLOAD_WAIT_TIMEOUT_MS) {
+                    delay(25L)
+                    waitedMs += 25L
+                }
+                if (activeGenerations.get() > 0) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Aguarde a conclusão ou cancelamento da geração ativa antes de trocar o modelo."),
+                    )
+                }
             }
 
             activeContextId?.let { existingId ->
@@ -332,17 +349,19 @@ class LlamaCppInferenceEngine(
             return@flow
         }
 
+        val targetCtx = parameters.contextLength.coerceIn(512, MAX_CONTEXT_LENGTH)
+        val effectiveThreads = if (parameters.threads <= 0) 4 else parameters.threads.coerceIn(1, 8)
         val needsLoad = activeContextId == null ||
             activeConfig?.modelPath != targetPath ||
-            activeConfig?.contextLength != parameters.contextLength ||
-            activeConfig?.threads != parameters.threads
+            activeConfig?.contextLength != targetCtx ||
+            activeConfig?.threads != effectiveThreads
 
         if (needsLoad) {
             val loadRes = load(
                 ModelConfig(
                     modelPath = targetPath,
-                    contextLength = parameters.contextLength,
-                    threads = parameters.threads,
+                    contextLength = targetCtx,
+                    threads = effectiveThreads,
                     temperature = parameters.temperature,
                     maxTokens = parameters.maxTokens,
                     enableThinking = parameters.enableThinking,
@@ -391,6 +410,7 @@ class LlamaCppInferenceEngine(
         var completionResult: Map<String, Any>? = null
         var completionFailure: Throwable? = null
 
+        activeGenerations.incrementAndGet()
         try {
             coroutineScope {
                 val job = launch(Dispatchers.IO) {
@@ -490,6 +510,7 @@ class LlamaCppInferenceEngine(
             throw ce
         } finally {
             tokenListener = null
+            activeGenerations.decrementAndGet()
         }
     }.flowOn(Dispatchers.IO)
 
@@ -506,6 +527,19 @@ class LlamaCppInferenceEngine(
     }
 
     override suspend fun unload(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (activeGenerations.get() > 0) {
+            cancelGeneration()
+            var waitedMs = 0L
+            while (activeGenerations.get() > 0 && waitedMs < UNLOAD_WAIT_TIMEOUT_MS) {
+                delay(25L)
+                waitedMs += 25L
+            }
+            if (activeGenerations.get() > 0) {
+                return@withContext Result.failure(
+                    IllegalStateException("Geração ativa não encerrou a tempo para descarregar o contexto com segurança."),
+                )
+            }
+        }
         engineMutex.withLock {
             _state.value = EngineState.UNLOADING
             activeContextId?.let { id ->
@@ -540,8 +574,12 @@ class LlamaCppInferenceEngine(
         }.getOrNull()
 
         if (!nativeFormatted.isNullOrBlank()) {
-            return if (!enableThinking && supportsThinking && !nativeFormatted.contains("/no_think")) {
-                nativeFormatted
+            return if (!enableThinking && supportsThinking && !nativeFormatted.contains("<think>") && !nativeFormatted.contains("/no_think")) {
+                if (nativeFormatted.endsWith("<|im_start|>assistant\n") || nativeFormatted.endsWith("<|im_start|>assistant")) {
+                    nativeFormatted.trimEnd('\n') + "\n<think>\n</think>\n"
+                } else {
+                    nativeFormatted + "\n<think>\n</think>\n"
+                }
             } else {
                 nativeFormatted
             }
@@ -603,5 +641,10 @@ class LlamaCppInferenceEngine(
             hardwareTelemetryNote = note,
             metrics = metrics,
         )
+    }
+
+    companion object {
+        const val MAX_CONTEXT_LENGTH = 16384
+        private const val UNLOAD_WAIT_TIMEOUT_MS = 5000L
     }
 }

@@ -34,6 +34,7 @@ data class SafOperationOutcome(
 )
 
 interface SafGateway {
+    fun hasPersistedPermission(treeUri: Uri, requireWrite: Boolean): Boolean = true
     fun listChildren(treeUri: Uri, folderUri: Uri?): List<SafDocumentItem>
     fun findDocument(treeUri: Uri, targetUri: Uri): SafDocumentItem?
     fun openInputStream(uri: Uri): InputStream?
@@ -47,6 +48,16 @@ interface SafGateway {
 class AndroidSafGateway(
     private val context: Context,
 ) : SafGateway {
+    override fun hasPersistedPermission(treeUri: Uri, requireWrite: Boolean): Boolean {
+        val permissions = runCatching { context.contentResolver.persistedUriPermissions }
+            .getOrNull() ?: return false
+        val targetTreeStr = treeUri.toString()
+        val match = permissions.firstOrNull { perm ->
+            perm.uri == treeUri || perm.uri.toString() == targetTreeStr
+        } ?: return false
+        return match.isReadPermission && (!requireWrite || match.isWritePermission)
+    }
+
     override fun listChildren(treeUri: Uri, folderUri: Uri?): List<SafDocumentItem> {
         val doc = resolveDocumentFile(treeUri, folderUri) ?: return emptyList()
         return doc.listFiles().map { child -> child.toSafItem() }
@@ -54,11 +65,10 @@ class AndroidSafGateway(
     }
 
     override fun findDocument(treeUri: Uri, targetUri: Uri): SafDocumentItem? {
-        val doc = DocumentFile.fromSingleUri(context, targetUri)
-            ?: DocumentFile.fromTreeUri(context, targetUri)
-            ?: return null
-        if (!doc.exists()) return null
-        return doc.toSafItem()
+        if (!isUriWithinTree(treeUri, targetUri)) return null
+        val scopedDoc = resolveTreeScopedDocument(treeUri, targetUri) ?: return null
+        if (!scopedDoc.exists()) return null
+        return scopedDoc.toSafItem()
     }
 
     override fun openInputStream(uri: Uri): InputStream? =
@@ -83,7 +93,8 @@ class AndroidSafGateway(
     }
 
     override fun renameDocument(treeUri: Uri, targetUri: Uri, newName: String): SafDocumentItem? {
-        val doc = DocumentFile.fromSingleUri(context, targetUri) ?: return null
+        if (!isUriWithinTree(treeUri, targetUri)) return null
+        val doc = resolveTreeScopedDocument(treeUri, targetUri) ?: return null
         if (!doc.renameTo(newName)) return null
         return doc.toSafItem()
     }
@@ -93,16 +104,47 @@ class AndroidSafGateway(
         return doc.delete()
     }
 
+    private fun isUriWithinTree(treeUri: Uri, targetUri: Uri): Boolean {
+        if (targetUri == treeUri || targetUri.toString() == treeUri.toString()) return true
+        if (treeUri.authority != null && targetUri.authority != null && treeUri.authority != targetUri.authority) {
+            return false
+        }
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        val rootDocUri = rootDocId?.let { DocumentsContract.buildDocumentUriUsingTree(treeUri, it) }
+        if (rootDocUri != null) {
+            if (targetUri == rootDocUri) return true
+            val isChild = runCatching {
+                DocumentsContract.isChildDocument(context.contentResolver, rootDocUri, targetUri)
+            }.getOrDefault(false)
+            if (isChild) return true
+        }
+        val targetTreeId = runCatching { DocumentsContract.getTreeDocumentId(targetUri) }.getOrNull()
+        val targetDocId = runCatching { DocumentsContract.getDocumentId(targetUri) }.getOrNull()
+        if (rootDocId != null && targetTreeId != null && targetTreeId == rootDocId) {
+            return true
+        }
+        if (rootDocId != null && targetDocId != null) {
+            return targetDocId == rootDocId || targetDocId.startsWith("$rootDocId/")
+        }
+        return false
+    }
+
+    private fun resolveTreeScopedDocument(treeUri: Uri, targetUri: Uri): DocumentFile? {
+        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return null
+        if (targetUri == treeUri || targetUri == root.uri) return root
+        val docId = runCatching { DocumentsContract.getDocumentId(targetUri) }.getOrNull()
+        if (docId != null) {
+            val built = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            return DocumentFile.fromTreeUri(context, built) ?: DocumentFile.fromSingleUri(context, built)
+        }
+        return DocumentFile.fromTreeUri(context, targetUri) ?: DocumentFile.fromSingleUri(context, targetUri)
+    }
+
     private fun resolveDocumentFile(treeUri: Uri, folderUri: Uri?): DocumentFile? {
         val root = DocumentFile.fromTreeUri(context, treeUri) ?: return null
         if (folderUri == null || folderUri == treeUri) return root
-        val docId = runCatching { DocumentsContract.getDocumentId(folderUri) }.getOrNull()
-        val single = if (docId != null) {
-            val built = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-            DocumentFile.fromTreeUri(context, built)
-        } else {
-            DocumentFile.fromTreeUri(context, folderUri)
-        }
+        if (!isUriWithinTree(treeUri, folderUri)) return null
+        val single = resolveTreeScopedDocument(treeUri, folderUri)
         return single?.takeIf { it.exists() && it.isDirectory }
     }
 
@@ -135,11 +177,32 @@ class SafFileManager(
 
     suspend fun countAuthorizedTrees(): Int = safGrantDao.countAll()
 
+    internal fun findAuthorizedDocument(treeUri: Uri, targetUri: Uri): SafDocumentItem? =
+        gateway.findDocument(treeUri, targetUri)
+
+    internal fun openAuthorizedInputStream(uri: Uri) =
+        gateway.openInputStream(uri)
+
     suspend fun registerAuthorizedTree(treeUri: Uri): Result<SafGrantEntity> = withContext(Dispatchers.IO) {
-        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         runCatching {
-            context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            context.contentResolver.takePersistableUriPermission(treeUri, rwFlags)
+        }.onFailure {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
         }
+        val permissions = runCatching { context.contentResolver.persistedUriPermissions }.getOrNull().orEmpty()
+        val persisted = permissions.firstOrNull { it.uri == treeUri || it.uri.toString() == treeUri.toString() }
+        if (persisted == null || !persisted.isReadPermission) {
+            return@withContext Result.failure(
+                IllegalStateException("O sistema Android não concedeu permissão SAF persistente para esta pasta."),
+            )
+        }
+
         val doc = DocumentFile.fromTreeUri(context, treeUri)
         val displayName = doc?.name?.takeIf { it.isNotBlank() }
             ?: runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
@@ -149,8 +212,8 @@ class SafFileManager(
         val grant = SafGrantEntity(
             uri = treeUri.toString(),
             displayName = displayName,
-            canRead = true,
-            canWrite = true,
+            canRead = persisted.isReadPermission,
+            canWrite = persisted.isWritePermission,
             grantedAt = System.currentTimeMillis(),
         )
         safGrantDao.upsert(grant)
@@ -162,7 +225,7 @@ class SafFileManager(
             outcome = "SAF_TREE_AUTHORIZED",
             verified = true,
             durationMs = 0L,
-            details = mapOf("uri" to grant.uri),
+            details = mapOf("uri" to grant.uri, "canWrite" to grant.canWrite),
         )
         Result.success(grant)
     }
@@ -273,8 +336,8 @@ class SafFileManager(
         name: String,
         disambiguateOnDuplicate: Boolean = false,
     ): SafOperationOutcome = withContext(Dispatchers.IO) {
-        ensureAuthorizedTree(treeUriString)?.let {
-            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada.")
+        ensureAuthorizedTree(treeUriString, requireWrite = true)?.let {
+            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada para escrita.")
         }
         val cleanName = sanitizeName(name)
         if (cleanName.isBlank()) {
@@ -311,8 +374,8 @@ class SafFileManager(
         mimeType: String = "text/plain",
         disambiguateOnDuplicate: Boolean = false,
     ): SafOperationOutcome = withContext(Dispatchers.IO) {
-        ensureAuthorizedTree(treeUriString)?.let {
-            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada.")
+        ensureAuthorizedTree(treeUriString, requireWrite = true)?.let {
+            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada para escrita.")
         }
         val cleanName = sanitizeName(name)
         if (cleanName.isBlank()) {
@@ -365,8 +428,8 @@ class SafFileManager(
         content: String,
         append: Boolean = false,
     ): SafOperationOutcome = withContext(Dispatchers.IO) {
-        ensureAuthorizedTree(treeUriString)?.let {
-            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada.")
+        ensureAuthorizedTree(treeUriString, requireWrite = true)?.let {
+            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada para escrita.")
         }
         val treeUri = Uri.parse(treeUriString)
         val docUri = Uri.parse(documentUriString)
@@ -404,8 +467,8 @@ class SafFileManager(
         documentUriString: String,
         newName: String,
     ): SafOperationOutcome = withContext(Dispatchers.IO) {
-        ensureAuthorizedTree(treeUriString)?.let {
-            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada.")
+        ensureAuthorizedTree(treeUriString, requireWrite = true)?.let {
+            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada para escrita.")
         }
         val cleanName = sanitizeName(newName)
         if (cleanName.isBlank()) {
@@ -434,8 +497,8 @@ class SafFileManager(
         newName: String? = null,
         disambiguateOnDuplicate: Boolean = true,
     ): SafOperationOutcome = withContext(Dispatchers.IO) {
-        ensureAuthorizedTree(treeUriString)?.let {
-            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada.")
+        ensureAuthorizedTree(treeUriString, requireWrite = true)?.let {
+            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada para escrita.")
         }
         val treeUri = Uri.parse(treeUriString)
         val sourceUri = Uri.parse(sourceDocUriString)
@@ -550,13 +613,13 @@ class SafFileManager(
         treeUriString: String,
         documentUriString: String,
     ): SafOperationOutcome = withContext(Dispatchers.IO) {
-        ensureAuthorizedTree(treeUriString)?.let {
-            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada.")
+        ensureAuthorizedTree(treeUriString, requireWrite = true)?.let {
+            return@withContext SafOperationOutcome(false, it.message ?: "Pasta SAF não autorizada para escrita.")
         }
         val treeUri = Uri.parse(treeUriString)
         val docUri = Uri.parse(documentUriString)
         val existing = gateway.findDocument(treeUri, docUri)
-            ?: return@withContext SafOperationOutcome(false, "Documento já não existe nesta pasta.")
+            ?: return@withContext SafOperationOutcome(false, "Documento não pertence à pasta autorizada ou já foi removido.")
         val deleted = gateway.deleteDocument(docUri)
         val stillExists = gateway.findDocument(treeUri, docUri) != null
         if (!deleted || stillExists) {
@@ -566,13 +629,24 @@ class SafFileManager(
         }
     }
 
-    private suspend fun ensureAuthorizedTree(treeUriString: String): IllegalAccessException? {
+    internal suspend fun ensureAuthorizedTree(
+        treeUriString: String,
+        requireWrite: Boolean = false,
+    ): IllegalAccessException? {
         if (treeUriString.isBlank()) {
             return IllegalAccessException("Nenhuma pasta SAF autorizada informada.")
         }
         val grants = safGrantDao.getAllOnce()
-        val authorized = grants.any { it.uri == treeUriString && it.canRead }
-        return if (authorized) null else IllegalAccessException("Acesso negado: a pasta '$treeUriString' não foi autorizada pelo usuário via SAF.")
+        val grant = grants.firstOrNull { it.uri == treeUriString && it.canRead }
+            ?: return IllegalAccessException("Acesso negado: a pasta '$treeUriString' não foi autorizada pelo usuário via SAF.")
+        if (requireWrite && !grant.canWrite) {
+            return IllegalAccessException("Acesso negado: a pasta '$treeUriString' foi autorizada apenas para leitura.")
+        }
+        val treeUri = Uri.parse(treeUriString)
+        if (!gateway.hasPersistedPermission(treeUri, requireWrite)) {
+            return IllegalAccessException("Permissão SAF persistente revogada pelo Android para '$treeUriString'.")
+        }
+        return null
     }
 
     private fun streamCopyAndHash(sourceUri: Uri, destUri: Uri): String? = runCatching {

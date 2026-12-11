@@ -8,6 +8,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.example.data.local.JarvisDatabase
 import com.example.data.local.JarvisMigrations
 import com.example.data.local.entity.ApprovalStatus
+import com.example.data.local.entity.DocumentChunkEntity
+import com.example.data.local.entity.DocumentSourceEntity
 import com.example.data.local.entity.MemoryScope
 import com.example.data.local.entity.ModelImportState
 import com.example.data.local.entity.LocalModelEntity
@@ -17,6 +19,7 @@ import com.example.data.local.entity.PendingApprovalEntity
 import com.example.data.local.entity.SafGrantEntity
 import com.example.data.local.entity.SearchProviderType
 import com.example.data.local.entity.SyncState
+import com.example.data.local.entity.SyncTombstoneEntity
 import com.example.data.local.entity.TaskStatus
 import com.example.data.repository.MemoryRepository
 import kotlinx.coroutines.flow.first
@@ -136,7 +139,7 @@ class JarvisMigrationTest {
             close()
         }
 
-        // 2. Executa e valida esquema 1 -> 2 -> 3 contra 2.json e 3.json
+        // 2. Executa e valida esquema 1 -> 2 -> 3 -> 4 contra 2.json, 3.json e 4.json
         helper.runMigrationsAndValidate(
             testDbName,
             2,
@@ -148,6 +151,12 @@ class JarvisMigrationTest {
             3,
             true,
             JarvisMigrations.MIGRATION_2_3,
+        ).close()
+        helper.runMigrationsAndValidate(
+            testDbName,
+            4,
+            true,
+            JarvisMigrations.MIGRATION_3_4,
         ).close()
 
         // 3. Reabre com Room real na versão 3 e verifica dados preservados e novas tabelas
@@ -348,6 +357,73 @@ class JarvisMigrationTest {
             assertEquals(6, settings.maxToolIterations)
         } finally {
             dbV3.close()
+        }
+    }
+
+    @Test
+    fun `migrate 3 to 4 preserves pending approvals creates tombstones and enables document fts4 search`() = runBlocking {
+        helper.createDatabase(testDbName, 3).apply {
+            execSQL(
+                """
+                INSERT INTO pending_approvals (id, taskId, conversationId, toolName, riskLevel, argumentsJson, summaryPtBr, status, createdAt, resolvedAt)
+                VALUES ('apr-v3', NULL, 'conv-v3', 'rename_file', 'LEVEL_2_MODIFY', '{"newName":"ok.txt"}', 'Renomear', 'PENDING', 1000, NULL)
+                """.trimIndent(),
+            )
+            close()
+        }
+
+        helper.runMigrationsAndValidate(
+            testDbName,
+            4,
+            true,
+            JarvisMigrations.MIGRATION_3_4,
+        ).close()
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbV4 = Room.databaseBuilder(context, JarvisDatabase::class.java, testDbName)
+            .addMigrations(*JarvisMigrations.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val preservedApproval = dbV4.pendingApprovalDao().getById("apr-v3")!!
+            assertEquals("", preservedApproval.argsHash)
+            assertEquals(0L, preservedApproval.expiresAt)
+
+            dbV4.syncTombstoneDao().upsert(
+                SyncTombstoneEntity("g-del-1", memoryVersion = 3, deletedAt = 5000L, syncState = SyncState.PENDING_SYNC),
+            )
+            assertEquals(1, dbV4.syncTombstoneDao().getPendingOnce().size)
+
+            dbV4.documentIndexDao().replaceDocumentIndex(
+                source = DocumentSourceEntity(
+                    documentUri = "content://tree/docs/contrato.pdf",
+                    treeUri = "content://tree/docs",
+                    displayName = "contrato.pdf",
+                    formatLabel = "PDF (PDFBox)",
+                    sizeBytes = 2048L,
+                    contentSha256 = "deadbeef",
+                    totalChunks = 1,
+                    ocrApplied = false,
+                    indexedAt = 5000L,
+                    updatedAt = 5000L,
+                ),
+                chunks = listOf(
+                    DocumentChunkEntity(
+                        documentUri = "content://tree/docs/contrato.pdf",
+                        documentName = "contrato.pdf",
+                        chunkIndex = 1,
+                        citationLabel = "Página 1",
+                        content = "Cláusula de confidencialidade offline no Infinix HOT 50.",
+                        createdAt = 5000L,
+                    ),
+                ),
+            )
+            val hits = dbV4.documentIndexDao().searchChunksFts("confidencialidade*", 10)
+            assertEquals(1, hits.size)
+            assertEquals("Página 1", hits.first().citationLabel)
+        } finally {
+            dbV4.close()
         }
     }
 }

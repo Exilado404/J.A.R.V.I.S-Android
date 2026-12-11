@@ -3,6 +3,7 @@ import { AuthenticatedDeviceContext, DeviceRow, Env, errorResponse } from './typ
 
 const MAX_CLOCK_SKEW_MS = 120_000;
 const NONCE_TTL_MS = 300_000;
+const MAX_BODY_BYTES = 512_000;
 
 export function requireAdminAuth(request: Request, env: Env): Response | null {
   const configured = env.JARVIS_ADMIN_TOKEN?.trim();
@@ -32,10 +33,10 @@ export async function authenticateDeviceRequest(
       response: errorResponse('Cabeçalhos de autenticação X-Jarvis-* obrigatórios ausentes.', 401, 'MISSING_AUTH_HEADERS'),
     };
   }
-  if (nonce.length < 16) {
+  if (nonce.length < 16 || nonce.length > 128) {
     return {
       ok: false,
-      response: errorResponse('Nonce inválido (mínimo 16 caracteres).', 401, 'INVALID_NONCE'),
+      response: errorResponse('Nonce inválido (16 a 128 caracteres).', 401, 'INVALID_NONCE'),
     };
   }
 
@@ -76,6 +77,13 @@ export async function authenticateDeviceRequest(
   }
 
   const rawBody = request.method === 'GET' || request.method === 'HEAD' ? '' : await request.text();
+  if (new TextEncoder().encode(rawBody).length > MAX_BODY_BYTES) {
+    return {
+      ok: false,
+      response: errorResponse('Corpo da requisição excede o limite de 512 KB.', 413, 'PAYLOAD_TOO_LARGE'),
+    };
+  }
+
   const url = new URL(request.url);
   const pathAndQuery = url.pathname + url.search;
   const signingInput = await buildHttpSigningInput(
@@ -106,11 +114,12 @@ export async function authenticateDeviceRequest(
 
   if (options.consumeNonceImmediately) {
     try {
-      await env.DB.prepare(
-        'INSERT INTO used_nonces (device_id, nonce, expires_at) VALUES (?1, ?2, ?3)',
-      )
-        .bind(device.device_id, nonce, now + NONCE_TTL_MS)
-        .run();
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM used_nonces WHERE expires_at > 0 AND expires_at < ?1').bind(now),
+        env.DB.prepare(
+          'INSERT INTO used_nonces (device_id, nonce, expires_at) VALUES (?1, ?2, ?3)',
+        ).bind(device.device_id, nonce, now + NONCE_TTL_MS),
+      ]);
     } catch {
       return {
         ok: false,
@@ -128,6 +137,10 @@ export async function authenticateDeviceRequest(
       rawBody,
     },
   };
+}
+
+export function pruneExpiredNoncesStatement(env: Env, nowMs: number = Date.now()): D1PreparedStatement {
+  return env.DB.prepare('DELETE FROM used_nonces WHERE expires_at > 0 AND expires_at < ?1').bind(nowMs);
 }
 
 export function nonceInsertStatement(env: Env, deviceId: string, nonce: string): D1PreparedStatement {

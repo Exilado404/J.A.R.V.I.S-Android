@@ -43,7 +43,7 @@ class SettingsRepository(
         val current = getSettings()
         val updated = current.copy(
             preferredModelPath = preferredModelPath?.trim() ?: current.preferredModelPath,
-            contextLength = contextLength?.coerceIn(512, 32768) ?: current.contextLength,
+            contextLength = contextLength?.coerceIn(512, 16384) ?: current.contextLength,
             temperature = temperature?.coerceIn(0.0f, 2.0f) ?: current.temperature,
             maxOutputTokens = maxOutputTokens?.coerceIn(64, 8192) ?: current.maxOutputTokens,
             threadsCount = threadsCount?.coerceIn(0, 8) ?: current.threadsCount,

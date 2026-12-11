@@ -18,10 +18,10 @@ import { handleWorkerFetch } from '../src/index.js';
 import { Env } from '../src/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MIGRATION_SQL = fs.readFileSync(
-  path.resolve(__dirname, '../../migrations/0001_init.sql'),
-  'utf-8',
-);
+const MIGRATION_SQL = [
+  fs.readFileSync(path.resolve(__dirname, '../../migrations/0001_init.sql'), 'utf-8'),
+  fs.readFileSync(path.resolve(__dirname, '../../migrations/0002_hardening.sql'), 'utf-8'),
+].join('\n');
 
 class SqliteD1Statement {
   constructor(
@@ -382,9 +382,16 @@ test('health, bootstrap OWNER, pareamento MEMBER, anti-replay, idempotência e r
   assert.equal(retryJson.accepted[0].serverSeq, 1);
 
   // Conflito de hash no mesmo eventId -> 409
+  const differentCtBytes = new TextEncoder().encode('tampered-ciphertext-blob');
   const hashConflictReq = await signedRequest('POST', '/v1/sync/push', ownerId, ownerKeys.seed, {
     vaultId,
-    events: [{ ...pushBody.events[0], ciphertextSha256: 'deadbeef'.repeat(8) }],
+    events: [
+      {
+        ...pushBody.events[0],
+        ciphertextB64: encodeBase64(differentCtBytes),
+        ciphertextSha256: await sha256Hex(differentCtBytes),
+      },
+    ],
   });
   assert.equal((await handleWorkerFetch(hashConflictReq, env)).status, 409);
 
@@ -475,4 +482,168 @@ test('health, bootstrap OWNER, pareamento MEMBER, anti-replay, idempotência e r
   assert.equal(adminJson.zeroPlaintextGuaranteed, true);
   assert.equal(adminJson.devices.length, 2);
   assert.equal(adminJson.recentEncryptedEvents.length, 2);
+});
+
+test('Worker rejeita nonce != 24B, SHA-256 divergente, payload > 64KB, conflito parcial de idempotência, envelope para revogado e ack futuro', async () => {
+  const { env } = makeEnv();
+  const ownerKeys = await createEd25519DeviceKeys(11);
+  const memberKeys = await createEd25519DeviceKeys(12);
+  const vaultId = 'vault-sec-002';
+  const ownerId = 'owner-sec-1';
+  const memberId = 'member-sec-2';
+
+  await handleWorkerFetch(
+    new Request('https://jarvis-sync.example/v1/pair/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': env.JARVIS_ADMIN_TOKEN! },
+      body: JSON.stringify({
+        vaultId,
+        deviceId: ownerId,
+        deviceName: 'Owner',
+        ed25519PubB64: ownerKeys.edPubB64,
+        x25519PubB64: ownerKeys.xPubB64,
+      }),
+    }),
+    env,
+  );
+
+  // Pair member and immediately revoke it
+  await handleWorkerFetch(
+    await signedRequest('POST', '/v1/pair/confirm', ownerId, ownerKeys.seed, {
+      vaultId,
+      deviceId: memberId,
+      deviceName: 'Member',
+      ed25519PubB64: memberKeys.edPubB64,
+      x25519PubB64: memberKeys.xPubB64,
+    }),
+    env,
+  );
+  await handleWorkerFetch(
+    await signedRequest('POST', '/v1/devices/revoke', ownerId, ownerKeys.seed, {
+      vaultId,
+      targetDeviceId: memberId,
+    }),
+    env,
+  );
+  await handleWorkerFetch(
+    await signedRequest('POST', '/v1/vault/ack', ownerId, ownerKeys.seed, { vaultId, keyEpoch: 2 }),
+    env,
+  );
+
+  // 1. Envelope destinado a dispositivo REVOGADO deve abortar com 409
+  const badEnv = await signedRequest('POST', '/v1/vault/envelopes', ownerId, ownerKeys.seed, {
+    envelopes: [
+      {
+        envelopeId: 'env-revoked',
+        vaultId,
+        keyEpoch: 2,
+        senderDeviceId: ownerId,
+        recipientDeviceId: memberId,
+        ephemeralX25519PubB64: ownerKeys.xPubB64,
+        nonceB64: encodeBase64(new Uint8Array(24).fill(1)),
+        ciphertextB64: encodeBase64(new Uint8Array(48).fill(2)),
+      },
+    ],
+  });
+  assert.equal((await handleWorkerFetch(badEnv, env)).status, 409);
+
+  // 2. Ack de época futura (epoch=99) deve ser rejeitado
+  const futureAck = await signedRequest('POST', '/v1/vault/ack', ownerId, ownerKeys.seed, {
+    vaultId,
+    keyEpoch: 99,
+  });
+  assert.equal((await handleWorkerFetch(futureAck, env)).status, 409);
+
+  // 3. Push com nonce != 24 bytes deve falhar com 400
+  const ct = new TextEncoder().encode('cipher-valid');
+  const ctB64 = encodeBase64(ct);
+  const ctSha = await sha256Hex(ct);
+  const badNoncePush = await signedRequest('POST', '/v1/sync/push', ownerId, ownerKeys.seed, {
+    vaultId,
+    events: [
+      {
+        eventId: 'ev-bad-nonce',
+        entityId: 'ent-1',
+        op: 'UPSERT',
+        keyEpoch: 2,
+        clientSeq: 1,
+        ciphertextB64: ctB64,
+        nonceB64: encodeBase64(new Uint8Array(12).fill(5)),
+        ciphertextSha256: ctSha,
+      },
+    ],
+  });
+  assert.equal((await handleWorkerFetch(badNoncePush, env)).status, 400);
+
+  // 4. Push com SHA-256 divergente do ciphertextB64 deve falhar com 400
+  const badShaPush = await signedRequest('POST', '/v1/sync/push', ownerId, ownerKeys.seed, {
+    vaultId,
+    events: [
+      {
+        eventId: 'ev-bad-sha',
+        entityId: 'ent-1',
+        op: 'UPSERT',
+        keyEpoch: 2,
+        clientSeq: 1,
+        ciphertextB64: ctB64,
+        nonceB64: encodeBase64(new Uint8Array(24).fill(5)),
+        ciphertextSha256: '0'.repeat(64),
+      },
+    ],
+  });
+  assert.equal((await handleWorkerFetch(badShaPush, env)).status, 400);
+
+  // 5. Push com ciphertext > 64KB deve falhar com 413
+  const bigBytes = new Uint8Array(65_537).fill(7);
+  const bigPush = await signedRequest('POST', '/v1/sync/push', ownerId, ownerKeys.seed, {
+    vaultId,
+    events: [
+      {
+        eventId: 'ev-too-big',
+        entityId: 'ent-1',
+        op: 'UPSERT',
+        keyEpoch: 2,
+        clientSeq: 1,
+        ciphertextB64: encodeBase64(bigBytes),
+        nonceB64: encodeBase64(new Uint8Array(24).fill(5)),
+        ciphertextSha256: await sha256Hex(bigBytes),
+      },
+    ],
+  });
+  assert.equal((await handleWorkerFetch(bigPush, env)).status, 413);
+
+  // 6. Push válido + tentativa de reenvio idempotente alterando op ('DELETE') com mesmo eventId e mesmo sha -> 409
+  const validPush = await signedRequest('POST', '/v1/sync/push', ownerId, ownerKeys.seed, {
+    vaultId,
+    events: [
+      {
+        eventId: 'ev-immutable-1',
+        entityId: 'ent-1',
+        op: 'UPSERT',
+        keyEpoch: 2,
+        clientSeq: 1,
+        ciphertextB64: ctB64,
+        nonceB64: encodeBase64(new Uint8Array(24).fill(6)),
+        ciphertextSha256: ctSha,
+      },
+    ],
+  });
+  assert.equal((await handleWorkerFetch(validPush, env)).status, 200);
+
+  const tamperedOpRetry = await signedRequest('POST', '/v1/sync/push', ownerId, ownerKeys.seed, {
+    vaultId,
+    events: [
+      {
+        eventId: 'ev-immutable-1',
+        entityId: 'ent-1',
+        op: 'DELETE',
+        keyEpoch: 2,
+        clientSeq: 1,
+        ciphertextB64: ctB64,
+        nonceB64: encodeBase64(new Uint8Array(24).fill(6)),
+        ciphertextSha256: ctSha,
+      },
+    ],
+  });
+  assert.equal((await handleWorkerFetch(tamperedOpRetry, env)).status, 409);
 });

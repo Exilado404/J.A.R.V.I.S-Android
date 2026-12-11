@@ -2,11 +2,10 @@ package com.example.data.local.dao
 
 import androidx.room.Dao
 import androidx.room.Embedded
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Relation
 import androidx.room.Transaction
+import androidx.room.Upsert
 import com.example.data.local.entity.TaskEntity
 import com.example.data.local.entity.TaskStatus
 import com.example.data.local.entity.TaskStepEntity
@@ -35,13 +34,13 @@ interface TaskDao {
     @Query("SELECT COUNT(*) FROM tasks")
     suspend fun countAll(): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertTask(task: TaskEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertSteps(steps: List<TaskStepEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertStep(step: TaskStepEntity)
 
     @Query("UPDATE tasks SET status = :status, notes = :notes, updatedAt = :updatedAt WHERE id = :taskId")

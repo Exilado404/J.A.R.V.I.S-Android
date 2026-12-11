@@ -1,10 +1,13 @@
 package com.example.agent
 
+import com.example.crypto.JarvisCrypto
+import com.example.crypto.Rfc8785CanonicalJson
 import com.example.data.local.dao.PendingApprovalDao
 import com.example.data.local.entity.ApprovalStatus
 import com.example.data.local.entity.PendingApprovalEntity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import org.json.JSONObject
 import java.util.UUID
 
 enum class PermissionRiskLevel(val level: Int, val labelPtBr: String) {
@@ -28,9 +31,14 @@ data class PermissionPolicySnapshot(
     val systemSettingsModificationAllowed: Boolean,
 )
 
+sealed interface ApprovalClaimOutcome {
+    data class Claimed(val entity: PendingApprovalEntity) : ApprovalClaimOutcome
+    data class Rejected(val reason: String) : ApprovalClaimOutcome
+}
+
 /**
  * Controla políticas de segurança de forma estritamente independente do modelo de IA.
- * Nenhum prompt ou chamada de ferramenta do LLM pode alterar regras ou autoaprovar ações sensíveis.
+ * Aprovações pendentes usam claim atômico CAS (single-use), hash canônico dos argumentos (argsHash) e TTL.
  */
 class PermissionManager(
     private val pendingApprovalDao: PendingApprovalDao? = null,
@@ -59,7 +67,11 @@ class PermissionManager(
         riskLevel: PermissionRiskLevel,
         argumentsJson: String,
         summaryPtBr: String,
+        ttlMs: Long = DEFAULT_APPROVAL_TTL_MS,
     ): PendingApprovalEntity {
+        val now = System.currentTimeMillis()
+        pendingApprovalDao?.expireStalePending(now)
+        val argsHash = computeArgsHash(toolName, argumentsJson)
         val entity = PendingApprovalEntity(
             id = UUID.randomUUID().toString(),
             taskId = taskId,
@@ -67,10 +79,13 @@ class PermissionManager(
             toolName = toolName,
             riskLevel = riskLevel.name,
             argumentsJson = argumentsJson,
+            argsHash = argsHash,
             summaryPtBr = summaryPtBr,
             status = ApprovalStatus.PENDING,
-            createdAt = System.currentTimeMillis(),
+            createdAt = now,
+            expiresAt = now + ttlMs.coerceAtLeast(1_000L),
             resolvedAt = null,
+            executionSummary = "",
         )
         pendingApprovalDao?.upsert(entity)
         return entity
@@ -78,12 +93,76 @@ class PermissionManager(
 
     suspend fun getApproval(id: String): PendingApprovalEntity? = pendingApprovalDao?.getById(id)
 
-    suspend fun resolveApproval(id: String, approved: Boolean) {
-        pendingApprovalDao?.resolve(
+    suspend fun claimApprovalForExecution(id: String): ApprovalClaimOutcome {
+        val dao = pendingApprovalDao
+            ?: return ApprovalClaimOutcome.Rejected("DAO de aprovações indisponível.")
+        val now = System.currentTimeMillis()
+        dao.expireStalePending(now)
+        val current = dao.getById(id)
+            ?: return ApprovalClaimOutcome.Rejected("Solicitação de aprovação não encontrada.")
+
+        if (current.status != ApprovalStatus.PENDING) {
+            return ApprovalClaimOutcome.Rejected("Solicitação já processada (estado: ${current.status.labelPtBr}).")
+        }
+        if (current.expiresAt in 1..now) {
+            return ApprovalClaimOutcome.Rejected("Solicitação expirada antes da confirmação.")
+        }
+
+        val claimedRows = dao.claimPendingForExecution(id, now)
+        if (claimedRows != 1) {
+            val latest = dao.getById(id)
+            val reason = when (latest?.status) {
+                ApprovalStatus.EXPIRED -> "Solicitação expirada."
+                ApprovalStatus.APPROVED, ApprovalStatus.EXECUTING -> "Aprovação já consumida."
+                ApprovalStatus.DENIED -> "Solicitação já foi negada."
+                else -> "Não foi possível reivindicar aprovação para execução."
+            }
+            return ApprovalClaimOutcome.Rejected(reason)
+        }
+
+        val claimed = dao.getById(id)
+            ?: return ApprovalClaimOutcome.Rejected("Solicitação desapareceu após reivindicação.")
+        if (claimed.argsHash.isNotBlank()) {
+            val recomputed = computeArgsHash(claimed.toolName, claimed.argumentsJson)
+            if (recomputed != claimed.argsHash) {
+                dao.finishExecuting(
+                    id = id,
+                    finalStatus = ApprovalStatus.DENIED,
+                    resolvedAt = System.currentTimeMillis(),
+                    executionSummary = "Bloqueada: divergência de integridade argsHash.",
+                )
+                return ApprovalClaimOutcome.Rejected("Integridade dos argumentos violada (argsHash divergente).")
+            }
+        }
+        return ApprovalClaimOutcome.Claimed(claimed)
+    }
+
+    suspend fun finishClaimedApproval(id: String, succeeded: Boolean, summary: String) {
+        pendingApprovalDao?.finishExecuting(
             id = id,
-            status = if (approved) ApprovalStatus.APPROVED else ApprovalStatus.DENIED,
+            finalStatus = if (succeeded) ApprovalStatus.APPROVED else ApprovalStatus.DENIED,
             resolvedAt = System.currentTimeMillis(),
+            executionSummary = summary.take(300),
         )
+    }
+
+    suspend fun denyApproval(id: String, reason: String = "Negada pelo usuário"): Boolean {
+        val dao = pendingApprovalDao ?: return false
+        val now = System.currentTimeMillis()
+        dao.expireStalePending(now)
+        return dao.denyPending(id, now, reason) == 1
+    }
+
+    suspend fun resolveApproval(id: String, approved: Boolean) {
+        if (approved) {
+            pendingApprovalDao?.resolve(
+                id = id,
+                status = ApprovalStatus.APPROVED,
+                resolvedAt = System.currentTimeMillis(),
+            )
+        } else {
+            denyApproval(id)
+        }
     }
 
     suspend fun collectPolicySnapshot(): PermissionPolicySnapshot =
@@ -101,4 +180,16 @@ class PermissionManager(
             safTreeAuthorizedCount = 0,
             systemSettingsModificationAllowed = false,
         )
+
+    companion object {
+        const val DEFAULT_APPROVAL_TTL_MS = 10 * 60 * 1000L
+
+        fun computeArgsHash(toolName: String, argumentsJson: String): String {
+            val canonicalArgs = runCatching {
+                Rfc8785CanonicalJson.canonicalize(JSONObject(argumentsJson))
+            }.getOrElse { argumentsJson.trim() }
+            val input = "$toolName\n$canonicalArgs".toByteArray(Charsets.UTF_8)
+            return JarvisCrypto.sha256Hex(input)
+        }
+    }
 }

@@ -7,6 +7,8 @@ import androidx.room.Query
 import com.example.data.local.entity.PairedDeviceEntity
 import com.example.data.local.entity.SyncEventEntity
 import com.example.data.local.entity.SyncOutboxStatus
+import com.example.data.local.entity.SyncState
+import com.example.data.local.entity.SyncTombstoneEntity
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -58,4 +60,22 @@ interface SyncEventDao {
 
     @Query("SELECT COUNT(*) FROM sync_events WHERE status IN ('PENDING', 'FAILED')")
     suspend fun countPendingEvents(): Int
+}
+
+@Dao
+interface SyncTombstoneDao {
+    @Query("SELECT * FROM sync_tombstones WHERE syncState IN ('PENDING_SYNC', 'SYNC_ERROR') ORDER BY deletedAt ASC")
+    suspend fun getPendingOnce(): List<SyncTombstoneEntity>
+
+    @Query("SELECT * FROM sync_tombstones WHERE globalId = :globalId LIMIT 1")
+    suspend fun getByGlobalId(globalId: String): SyncTombstoneEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(tombstone: SyncTombstoneEntity)
+
+    @Query("UPDATE sync_tombstones SET syncState = :syncState WHERE globalId = :globalId")
+    suspend fun updateSyncState(globalId: String, syncState: SyncState)
+
+    @Query("SELECT COUNT(*) FROM sync_tombstones WHERE syncState = 'PENDING_SYNC'")
+    suspend fun countPending(): Int
 }

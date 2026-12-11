@@ -10,6 +10,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
@@ -189,7 +190,8 @@ class CloudflareSyncClient(
         vaultId: String,
     ): Result<List<RemoteKeyEnvelopeDto>> {
         val baseUrl = validateServerUrl(rawUrl).getOrElse { return Result.failure(it) }
-        val path = "/v1/vault/envelopes/pending?vaultId=$vaultId"
+        val encodedVault = URLEncoder.encode(vaultId, "UTF-8")
+        val path = "/v1/vault/envelopes/pending?vaultId=$encodedVault"
         val res = executeSignedRequest(baseUrl, "GET", path, "", identity).getOrElse { return Result.failure(it) }
         val arr = res.optJSONArray("envelopes") ?: return Result.success(emptyList())
         val out = mutableListOf<RemoteKeyEnvelopeDto>()
@@ -231,7 +233,8 @@ class CloudflareSyncClient(
         vaultId: String,
     ): Result<List<RemoteDeviceDto>> {
         val baseUrl = validateServerUrl(rawUrl).getOrElse { return Result.failure(it) }
-        val res = executeSignedRequest(baseUrl, "GET", "/v1/devices?vaultId=$vaultId", "", identity)
+        val encodedVault = URLEncoder.encode(vaultId, "UTF-8")
+        val res = executeSignedRequest(baseUrl, "GET", "/v1/devices?vaultId=$encodedVault", "", identity)
             .getOrElse { return Result.failure(it) }
         val arr = res.optJSONArray("devices") ?: return Result.success(emptyList())
         val list = mutableListOf<RemoteDeviceDto>()
@@ -293,7 +296,8 @@ class CloudflareSyncClient(
         limit: Int = 100,
     ): Result<List<RemoteEncryptedEventDto>> {
         val baseUrl = validateServerUrl(rawUrl).getOrElse { return Result.failure(it) }
-        val path = "/v1/sync/pull?vaultId=$vaultId&afterSeq=$afterSeq&limit=$limit"
+        val encodedVault = URLEncoder.encode(vaultId, "UTF-8")
+        val path = "/v1/sync/pull?vaultId=$encodedVault&afterSeq=$afterSeq&limit=$limit"
         val res = executeSignedRequest(baseUrl, "GET", path, "", identity)
             .getOrElse { return Result.failure(it) }
         val arr = res.optJSONArray("events") ?: return Result.success(emptyList())

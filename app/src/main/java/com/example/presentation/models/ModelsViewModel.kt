@@ -1,17 +1,22 @@
 package com.example.presentation.models
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.WorkInfo
+import com.example.audio.PiperTtsManager
+import com.example.audio.PiperTtsState
 import com.example.audio.WhisperVoiceManager
 import com.example.audio.WhisperVoiceState
 import com.example.data.local.entity.LocalModelEntity
 import com.example.inference.EngineDiagnostics
+import com.example.inference.EngineResourceCoordinator
 import com.example.inference.HardwareTelemetryCollector
 import com.example.inference.HardwareTelemetrySnapshot
 import com.example.inference.InferenceEngine
+import com.example.inference.ResourceCoordinatorSnapshot
 import com.example.models.ModelImportWorker
 import com.example.models.ModelManager
 import com.example.models.OnnxModelManager
@@ -43,6 +48,15 @@ data class ModelsUiState(
     val isLoadingEngine: Boolean = false,
     val whisperState: WhisperVoiceState = WhisperVoiceState(),
     val onnxStatus: OnnxRuntimeStatus? = null,
+    val piperState: PiperTtsState = PiperTtsState(),
+    val resourceSnapshot: ResourceCoordinatorSnapshot? = null,
+)
+
+private data class SecondaryRuntimeBundle(
+    val whisper: WhisperVoiceState,
+    val onnx: OnnxRuntimeStatus?,
+    val piper: PiperTtsState,
+    val resource: ResourceCoordinatorSnapshot?,
 )
 
 class ModelsViewModel(
@@ -52,6 +66,8 @@ class ModelsViewModel(
     private val telemetryCollector: HardwareTelemetryCollector,
     private val whisperVoiceManager: WhisperVoiceManager? = null,
     private val onnxModelManager: OnnxModelManager? = null,
+    private val piperTtsManager: PiperTtsManager? = null,
+    private val engineResourceCoordinator: EngineResourceCoordinator? = null,
 ) : ViewModel() {
 
     private val statusNoticeFlow = MutableStateFlow<String?>(null)
@@ -67,7 +83,11 @@ class ModelsViewModel(
     private val secondaryRuntimesFlow = combine(
         whisperVoiceManager?.state ?: flowOf(WhisperVoiceState()),
         onnxModelManager?.status ?: flowOf(null),
-    ) { whisper, onnx -> whisper to onnx }
+        piperTtsManager?.state ?: flowOf(PiperTtsState()),
+        engineResourceCoordinator?.snapshot ?: flowOf(null),
+    ) { whisper, onnx, piper, resource ->
+        SecondaryRuntimeBundle(whisper, onnx, piper, resource)
+    }
 
     val uiState: StateFlow<ModelsUiState> = combine(
         modelManager.observeModels(),
@@ -76,7 +96,6 @@ class ModelsViewModel(
         hardwareFlow,
         combine(statusNoticeFlow, loadingEngineFlow, secondaryRuntimesFlow) { n, l, s -> Triple(n, l, s) },
     ) { models, engineDiag, workInfos, hw, (notice, isLoading, secondary) ->
-        val (whisper, onnx) = secondary
         val latestWork = workInfos.firstOrNull()
         val importUi = when (latestWork?.state) {
             WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING -> {
@@ -109,8 +128,10 @@ class ModelsViewModel(
             importProgress = importUi,
             statusNotice = notice,
             isLoadingEngine = isLoading,
-            whisperState = whisper,
-            onnxStatus = onnx,
+            whisperState = secondary.whisper,
+            onnxStatus = secondary.onnx,
+            piperState = secondary.piper,
+            resourceSnapshot = secondary.resource,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -119,6 +140,12 @@ class ModelsViewModel(
     )
 
     fun startImport(uri: Uri) {
+        runCatching {
+            app.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
         statusNoticeFlow.value = "Importação iniciada via SAF."
         ModelImportWorker.enqueue(app, uri)
     }
@@ -139,8 +166,12 @@ class ModelsViewModel(
     fun loadActiveModel() {
         viewModelScope.launch {
             loadingEngineFlow.value = true
+            val ramSnap = engineResourceCoordinator?.prepareForPrimaryLlmLoad()
             modelManager.loadActiveModelIntoEngine()
-                .onSuccess { statusNoticeFlow.value = "Modelo carregado com sucesso no motor nativo (mmap)." }
+                .onSuccess {
+                    val evictionNote = ramSnap?.lastEvictionNote?.let { " ($it)" } ?: ""
+                    statusNoticeFlow.value = "Modelo carregado com sucesso no motor nativo (mmap).$evictionNote"
+                }
                 .onFailure { statusNoticeFlow.value = "Falha ao carregar modelo: ${it.message}" }
             refreshHardwareAndIntegrity()
             loadingEngineFlow.value = false
@@ -167,7 +198,7 @@ class ModelsViewModel(
         val mgr = whisperVoiceManager ?: return
         viewModelScope.launch {
             mgr.importWhisperModel(uri)
-                .onSuccess { statusNoticeFlow.value = "Modelo Whisper '${it.fileName}' importado para voz offline." }
+                .onSuccess { statusNoticeFlow.value = "Modelo Whisper '${it.fileName}' (${it.variantLabel}) importado para voz offline." }
                 .onFailure { statusNoticeFlow.value = "Erro Whisper: ${it.message}" }
         }
     }
@@ -195,12 +226,52 @@ class ModelsViewModel(
         statusNoticeFlow.value = "Modelo ONNX removido."
     }
 
+    fun importPiperVoiceFiles(uris: List<Uri>) {
+        val mgr = piperTtsManager ?: return
+        viewModelScope.launch {
+            mgr.importVoiceFiles(uris)
+                .onSuccess { info ->
+                    val status = if (info.hasConfigJson) "pronta" else "aguardando .onnx.json"
+                    statusNoticeFlow.value = "Voz Piper '${info.voiceName}' importada ($status)."
+                }
+                .onFailure { err ->
+                    statusNoticeFlow.value = "Erro Piper TTS: ${err.message}"
+                }
+        }
+    }
+
+    fun selectPiperVoice(path: String) {
+        piperTtsManager?.selectVoice(path)
+    }
+
+    fun deletePiperVoice(path: String) {
+        piperTtsManager?.deleteVoice(path)
+        statusNoticeFlow.value = "Voz Piper removida."
+        engineResourceCoordinator?.collectSnapshot(null)
+    }
+
+    fun testSpeakPiper() {
+        val mgr = piperTtsManager ?: return
+        viewModelScope.launch {
+            engineResourceCoordinator?.ensureSecondaryHeadroom(forWhisper = false)
+            mgr.speak("J.A.R.V.I.S. operando com síntese de voz local offline.")
+                .onFailure { err -> statusNoticeFlow.value = "Piper TTS: ${err.message}" }
+            engineResourceCoordinator?.collectSnapshot()
+        }
+    }
+
+    fun stopPiperSpeech() {
+        piperTtsManager?.stop()
+    }
+
     fun refreshHardwareAndIntegrity() {
         viewModelScope.launch {
             modelManager.verifyIntegrity()
             whisperVoiceManager?.refreshModels()
             onnxModelManager?.refresh()
+            piperTtsManager?.refreshVoices()
             hardwareFlow.value = telemetryCollector.collect()
+            engineResourceCoordinator?.collectSnapshot()
         }
     }
 

@@ -33,11 +33,28 @@ data class WhisperModelInfo(
     val fileName: String,
     val absolutePath: String,
     val sizeBytes: Long,
-)
+    val variantLabel: String = inferVariantLabel(fileName, sizeBytes),
+) {
+    companion object {
+        fun inferVariantLabel(name: String, bytes: Long): String {
+            val lower = name.lowercase()
+            return when {
+                lower.contains("tiny") -> "Tiny"
+                lower.contains("base") -> "Base"
+                lower.contains("small") -> "Small"
+                lower.contains("medium") -> "Medium"
+                bytes in 1L..95_000_000L -> "Tiny (~${bytes / (1024L * 1024L)} MB)"
+                bytes in 95_000_001L..250_000_000L -> "Base (~${bytes / (1024L * 1024L)} MB)"
+                else -> "GGML (${bytes / (1024L * 1024L)} MB)"
+            }
+        }
+    }
+}
 
 data class WhisperVoiceState(
     val models: List<WhisperModelInfo> = emptyList(),
     val activeModelPath: String? = null,
+    val isModelLoadedInRam: Boolean = false,
     val isRecording: Boolean = false,
     val isTranscribing: Boolean = false,
     val lastError: String? = null,
@@ -65,6 +82,8 @@ class WhisperVoiceManager(context: Context) {
     @Volatile
     private var recordingJob: Job? = null
     @Volatile
+    private var transcriptionJob: Job? = null
+    @Volatile
     private var activeWavFile: File? = null
 
     private fun refreshModelsSnapshot(
@@ -81,6 +100,7 @@ class WhisperVoiceManager(context: Context) {
         return current.copy(
             models = list,
             activeModelPath = active,
+            isModelLoadedInRam = loadedModel != null,
             systemInfo = sysInfo,
         )
     }
@@ -133,11 +153,19 @@ class WhisperVoiceManager(context: Context) {
         }
     }
 
-    fun deleteModel(path: String) {
-        if (loadedModelPath == path) {
-            runCatching { loadedModel?.let { Whisper.releaseModel(it) } }
+    fun releaseLoadedModel() {
+        val current = loadedModel
+        if (current != null) {
+            runCatching { Whisper.releaseModel(current) }
             loadedModel = null
             loadedModelPath = null
+            _state.value = _state.value.copy(isModelLoadedInRam = false)
+        }
+    }
+
+    fun deleteModel(path: String) {
+        if (loadedModelPath == path) {
+            releaseLoadedModel()
         }
         File(path).delete()
         _state.value = refreshModelsSnapshot(_state.value)
@@ -206,6 +234,24 @@ class WhisperVoiceManager(context: Context) {
         return Result.success(Unit)
     }
 
+    suspend fun cancelRecording() = withContext(Dispatchers.IO) {
+        _state.value = _state.value.copy(isRecording = false)
+        runCatching { activeRecorder?.stop() }
+        recordingJob?.cancel()
+        runCatching { recordingJob?.join() }
+        recordingJob = null
+        runCatching { activeRecorder?.release() }
+        activeRecorder = null
+        activeWavFile?.delete()
+        activeWavFile = null
+    }
+
+    fun cancelTranscription() {
+        transcriptionJob?.cancel()
+        transcriptionJob = null
+        _state.value = _state.value.copy(isTranscribing = false)
+    }
+
     suspend fun stopRecordingAndTranscribe(language: String = "pt"): Result<String> = withContext(Dispatchers.IO) {
         _state.value = _state.value.copy(isRecording = false)
         runCatching { activeRecorder?.stop() }
@@ -232,6 +278,8 @@ class WhisperVoiceManager(context: Context) {
         val modelPath = _state.value.activeModelPath
             ?: return@withContext Result.failure(IllegalStateException("Nenhum modelo Whisper (.bin) selecionado."))
         _state.value = _state.value.copy(isTranscribing = true, lastError = null)
+        val job = coroutineContext[Job]
+        transcriptionJob = job
 
         runCatching {
             val model = ensureModelLoaded(modelPath)
@@ -250,7 +298,8 @@ class WhisperVoiceManager(context: Context) {
         }.onFailure { err ->
             _state.value = _state.value.copy(lastError = err.message)
         }.also {
-            _state.value = _state.value.copy(isTranscribing = false)
+            if (transcriptionJob == job) transcriptionJob = null
+            _state.value = _state.value.copy(isTranscribing = false, isModelLoadedInRam = loadedModel != null)
         }
     }
 
@@ -267,6 +316,7 @@ class WhisperVoiceManager(context: Context) {
         val model = Whisper.loadModel(appContext, path)
         loadedModel = model
         loadedModelPath = path
+        _state.value = _state.value.copy(isModelLoadedInRam = true)
         return model
     }
 

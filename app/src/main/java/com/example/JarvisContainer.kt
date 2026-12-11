@@ -8,6 +8,7 @@ import com.example.agent.DiagnosticManager
 import com.example.agent.MemoryManager
 import com.example.agent.PermissionManager
 import com.example.agent.TaskManager
+import com.example.audio.PiperTtsManager
 import com.example.audio.WhisperVoiceManager
 import com.example.crypto.JarvisSecretStore
 import com.example.data.local.JarvisDatabase
@@ -16,9 +17,11 @@ import com.example.data.repository.DiagnosticRepository
 import com.example.data.repository.MemoryRepository
 import com.example.data.repository.SettingsRepository
 import com.example.data.repository.TaskRepository
+import com.example.files.DocumentIndexRepository
 import com.example.files.RichDocumentExtractor
 import com.example.files.SafFileManager
 import com.example.inference.DefaultInferenceEngineFactory
+import com.example.inference.EngineResourceCoordinator
 import com.example.inference.HardwareTelemetryCollector
 import com.example.inference.InferenceBackendType
 import com.example.inference.InferenceEngine
@@ -50,6 +53,8 @@ class JarvisContainer(
         memoryDao = database.memoryDao(),
         memoryHistoryDao = database.memoryHistoryDao(),
         memoryConflictDao = database.memoryConflictDao(),
+        syncTombstoneDao = database.syncTombstoneDao(),
+        database = database,
     )
     val settingsRepository = SettingsRepository(database.appSettingsDao())
     val diagnosticRepository = DiagnosticRepository(database.diagnosticLogDao())
@@ -78,8 +83,22 @@ class JarvisContainer(
     val internetSearchManager = InternetSearchManager(settingsRepository = settingsRepository)
 
     val richDocumentExtractor = RichDocumentExtractor(appContext)
+    val documentIndexRepository = DocumentIndexRepository(
+        context = appContext,
+        documentIndexDao = database.documentIndexDao(),
+        safFileManager = safFileManager,
+        extractor = richDocumentExtractor,
+    )
     val whisperVoiceManager = WhisperVoiceManager(appContext)
+    val piperTtsManager = PiperTtsManager(appContext)
     val onnxModelManager = OnnxModelManager(appContext)
+
+    val engineResourceCoordinator = EngineResourceCoordinator(
+        telemetryCollector = telemetryCollector,
+        inferenceEngine = inferenceEngine,
+        whisperVoiceManager = whisperVoiceManager,
+        piperTtsManager = piperTtsManager,
+    )
 
     val modelManager = ModelManager(
         context = appContext,
@@ -109,6 +128,7 @@ class JarvisContainer(
             internetSearchManager = internetSearchManager,
             memoryManager = memoryManager,
             taskManager = taskManager,
+            documentIndexRepository = documentIndexRepository,
         ).buildAllTools(),
         permissionManager = permissionManager,
         auditLogger = auditLogger,

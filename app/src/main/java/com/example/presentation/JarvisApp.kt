@@ -92,11 +92,18 @@ fun JarvisApp(
                 settingsRepository = container.settingsRepository,
                 richDocumentExtractor = container.richDocumentExtractor,
                 whisperVoiceManager = container.whisperVoiceManager,
+                piperTtsManager = container.piperTtsManager,
+                engineResourceCoordinator = container.engineResourceCoordinator,
             )
         },
     )
     val filesViewModel: FilesViewModel = viewModel(
-        factory = singleFactory { FilesViewModel(safFileManager = container.safFileManager) },
+        factory = singleFactory {
+            FilesViewModel(
+                safFileManager = container.safFileManager,
+                documentIndexRepository = container.documentIndexRepository,
+            )
+        },
     )
     val tasksViewModel: TasksViewModel = viewModel(
         factory = singleFactory { TasksViewModel(taskManager = container.taskManager) },
@@ -113,6 +120,8 @@ fun JarvisApp(
                 telemetryCollector = container.telemetryCollector,
                 whisperVoiceManager = container.whisperVoiceManager,
                 onnxModelManager = container.onnxModelManager,
+                piperTtsManager = container.piperTtsManager,
+                engineResourceCoordinator = container.engineResourceCoordinator,
             )
         },
     )
@@ -223,7 +232,12 @@ fun JarvisApp(
                                     },
                                     onClearAttachment = chatViewModel::clearAttachment,
                                     onToggleVoiceRecording = chatViewModel::toggleVoiceRecording,
+                                    onCancelVoiceRecording = chatViewModel::cancelVoiceRecording,
                                     onConsumeVoiceDraft = chatViewModel::consumeTranscribedVoiceDraft,
+                                    onSpeakText = chatViewModel::speakText,
+                                    onStopSpeaking = chatViewModel::stopSpeaking,
+                                    onToggleAutoSpeak = chatViewModel::toggleAutoSpeak,
+                                    onTranslateMessage = chatViewModel::translateMessage,
                                     onSearchQueryChange = chatViewModel::updateSearchQuery,
                                     onToggleThinking = chatViewModel::toggleThinkingMode,
                                     onResolveApproval = chatViewModel::resolveApproval,
@@ -253,6 +267,8 @@ fun JarvisApp(
                                     onDuplicateCopy = filesViewModel::duplicateCopyItem,
                                     onDeleteItem = filesViewModel::deleteItem,
                                     onDismissStatus = filesViewModel::dismissStatus,
+                                    onIndexDocument = filesViewModel::indexDocument,
+                                    onDocIndexQueryChange = filesViewModel::searchIndexedDocuments,
                                 )
                             }
                             composable(JarvisDestination.TASKS.route) {
@@ -299,6 +315,11 @@ fun JarvisApp(
                                     onDeleteWhisperModel = modelsViewModel::deleteWhisperModel,
                                     onImportOnnxUri = modelsViewModel::importOnnxModel,
                                     onDeleteOnnxModel = modelsViewModel::deleteOnnxModel,
+                                    onImportPiperUris = modelsViewModel::importPiperVoiceFiles,
+                                    onSelectPiperVoice = modelsViewModel::selectPiperVoice,
+                                    onDeletePiperVoice = modelsViewModel::deletePiperVoice,
+                                    onTestSpeakPiper = modelsViewModel::testSpeakPiper,
+                                    onStopPiper = modelsViewModel::stopPiperSpeech,
                                     onDismissNotice = modelsViewModel::dismissNotice,
                                 )
                             }
@@ -333,8 +354,10 @@ fun JarvisApp(
                             composable(JarvisDestination.SETTINGS.route) {
                                 val settingsState by settingsViewModel.settings.collectAsStateWithLifecycle()
                                 val filesState by filesViewModel.uiState.collectAsStateWithLifecycle()
+                                val modelsState by modelsViewModel.uiState.collectAsStateWithLifecycle()
                                 SettingsScreen(
                                     settings = settingsState,
+                                    activeModel = modelsState.activeModel,
                                     safAuthorizedCount = filesState.authorizedTrees.size,
                                     onApplyHelioPreset = settingsViewModel::applyHelioG100ConservativePreset,
                                     onSaveModelPath = settingsViewModel::saveModelPath,

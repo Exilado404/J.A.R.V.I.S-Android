@@ -78,13 +78,14 @@ class GgufParserAndModelManagerTest {
     }
 
     @Test
-    fun `gguf parser extracts qwen35 metadata and rejects bad magic version and overflow`() {
+    fun `gguf parser extracts qwen35 metadata and rejects bad magic version overflow alignment and truncated tensor data`() {
         val validBytes = buildSyntheticGgufBytes(
             architecture = "qwen35",
             name = "Qwen3.5-4B-Q4_K_M",
             fileType = 15,
             contextLength = 32768,
             chatTemplate = "<|im_start|>{{content}}<think>",
+            tensorCount = 2,
         )
         val parsed = GgufParser.parse(ByteArrayInputStream(validBytes))
         assertTrue(parsed.isStructurallyValid)
@@ -95,6 +96,34 @@ class GgufParserAndModelManagerTest {
         assertEquals(32768, parsed.contextLengthHint)
         assertTrue(parsed.hasChatTemplate)
         assertTrue(parsed.supportsThinkingHint)
+
+        // Validação com tamanho real do arquivo (parseInternal com fileLength)
+        val tempValid = File.createTempFile("valid_gguf_", ".gguf", context.cacheDir).apply {
+            writeBytes(validBytes)
+            sourceTempFiles.add(this)
+        }
+        assertTrue(GgufParser.parse(tempValid).isStructurallyValid)
+
+        // Truncamento de payload de tensor detectado em File
+        val tempTruncated = File.createTempFile("trunc_gguf_", ".gguf", context.cacheDir).apply {
+            writeBytes(validBytes.copyOf(validBytes.size - 16))
+            sourceTempFiles.add(this)
+        }
+        val parsedTruncated = GgufParser.parse(tempTruncated)
+        assertFalse(parsedTruncated.isStructurallyValid)
+        assertTrue(parsedTruncated.failureReason.orEmpty().contains("truncado", ignoreCase = true))
+
+        // Offset não alinhado a 32 bytes deve falhar
+        val unalignedBytes = buildSyntheticGgufBytes(
+            architecture = "qwen35",
+            name = "Unaligned",
+            fileType = 15,
+            contextLength = 2048,
+            chatTemplate = "chat",
+            tensorCount = 1,
+            misalignOffset = true,
+        )
+        assertFalse(GgufParser.parse(ByteArrayInputStream(unalignedBytes)).isStructurallyValid)
 
         // Magic inválido
         val badMagic = GgufParser.parse(ByteArrayInputStream("NOTG1234".toByteArray()))
@@ -123,7 +152,7 @@ class GgufParserAndModelManagerTest {
     }
 
     @Test
-    fun `model manager imports via uri verifies sha256 switches active default and deletes only managed copy`() = runBlocking {
+    fun `model manager imports via uri verifies sha256 switches active default blocks loaded delete and cleans invalid files`() = runBlocking {
         val extFile = File.createTempFile("qwen_src_", ".gguf", context.cacheDir).apply {
             writeBytes(buildSyntheticGgufBytes("qwen35", "Qwen3.5-Test", 15, 4096, "<|im_start|>"))
             sourceTempFiles.add(this)
@@ -144,7 +173,20 @@ class GgufParserAndModelManagerTest {
         modelManager.setActiveDefaultModel(second.id).getOrThrow()
         assertEquals(second.id, modelManager.getActiveModel()?.id)
 
-        // Deletar cópia gerenciada remove somente filesDir/models e mantém arquivo fonte intacto
+        // Não permite deletar modelo que está atualmente carregado no InferenceEngine
+        val fakeLoadedEngine = NoOpTestEngine(loadedPath = second.managedFilePath)
+        val guardedManager = ModelManager(
+            context = context,
+            localModelDao = db.localModelDao(),
+            settingsRepository = SettingsRepository(db.appSettingsDao()),
+            inferenceEngine = fakeLoadedEngine,
+            auditLogger = AuditLogger(context, db.operationLogDao()),
+        )
+        val blockedDelete = guardedManager.deleteManagedModel(second.id)
+        assertTrue(blockedDelete.isFailure)
+        assertTrue(File(second.managedFilePath).exists())
+
+        // Deletar cópia gerenciada quando descarregado remove somente filesDir/models e mantém arquivo fonte intacto
         modelManager.deleteManagedModel(second.id).getOrThrow()
         assertFalse(File(second.managedFilePath).exists())
         assertTrue(extFile2.exists())
@@ -166,6 +208,8 @@ class GgufParserAndModelManagerTest {
         fileType: Int,
         contextLength: Int,
         chatTemplate: String,
+        tensorCount: Int = 2,
+        misalignOffset: Boolean = false,
     ): ByteArray {
         val out = ByteArrayOutputStream()
         fun writeIntLE(v: Int) = out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array())
@@ -178,7 +222,7 @@ class GgufParserAndModelManagerTest {
 
         writeIntLE(0x46554747) // "GGUF"
         writeIntLE(3)          // v3
-        writeLongLE(10L)       // tensorCount
+        writeLongLE(tensorCount.toLong()) // tensorCount
         writeLongLE(5L)        // kvCount
 
         // 1: general.architecture (type 8 = STRING)
@@ -206,15 +250,41 @@ class GgufParserAndModelManagerTest {
         writeIntLE(8)
         writeGgufStr(chatTemplate)
 
+        // Descritores de tensores válidos: F32 (ggmlType=0), 1D [32] -> 128 bytes cada
+        for (t in 0 until tensorCount) {
+            writeGgufStr("blk.$t.weight")
+            writeIntLE(1)          // n_dims = 1
+            writeLongLE(32L)       // dim[0] = 32 floats
+            writeIntLE(0)          // ggmlType = F32 (4 bytes each -> 128 bytes)
+            val offset = if (misalignOffset) 7L else t * 128L
+            writeLongLE(offset)
+        }
+
+        // Alinhamento a 32 bytes + payload dos tensores
+        val rem = out.size() % 32
+        if (rem != 0) {
+            out.write(ByteArray(32 - rem))
+        }
+        out.write(ByteArray(tensorCount * 128))
         return out.toByteArray()
     }
 
-    private class NoOpTestEngine : InferenceEngine {
+    private class NoOpTestEngine(loadedPath: String? = null) : InferenceEngine {
         override val backendType = InferenceBackendType.UNAVAILABLE
-        private val _state = MutableStateFlow(EngineState.UNAVAILABLE)
+        private val _state = MutableStateFlow(if (loadedPath != null) EngineState.READY else EngineState.UNAVAILABLE)
         override val state: StateFlow<EngineState> = _state.asStateFlow()
         override val diagnostics: StateFlow<EngineDiagnostics> = MutableStateFlow(
-            EngineDiagnostics("noop", "NoOp", InferenceBackendType.UNAVAILABLE, EngineState.UNAVAILABLE, false, null, false, null, "Não medido"),
+            EngineDiagnostics(
+                "noop",
+                "NoOp",
+                InferenceBackendType.UNAVAILABLE,
+                _state.value,
+                loadedPath != null,
+                loadedPath,
+                false,
+                null,
+                "Não medido",
+            ),
         ).asStateFlow()
         override suspend fun checkAvailability() = EngineAvailability(false, "NoOp")
         override suspend fun load(model: ModelConfig) = Result.failure<Unit>(IllegalStateException("NoOp"))

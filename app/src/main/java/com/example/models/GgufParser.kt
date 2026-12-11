@@ -27,9 +27,8 @@ data class GgufInspectionResult(
 
 /**
  * Parser binário independente do formato GGUF (little-endian).
- * Separa explicitamente:
- *  - validade estrutural do arquivo GGUF (magic, versão, contagens, bounds/overflow);
- *  - compatibilidade esperada com o runtime llama.cpp embarcado (arquiteturas suportadas, ex.: qwen35).
+ * Valida cabeçalho, pares KV, todos os descritores de tensores (dimensões, tipo GGML, offset e overflow),
+ * alinhamento (general.alignment) e bounds dos dados contra o tamanho real do arquivo quando disponível.
  */
 object GgufParser {
     private const val GGUF_MAGIC_LE = 0x46554747 // "GGUF"
@@ -37,6 +36,7 @@ object GgufParser {
     private const val MAX_REASONABLE_KV = 500_000L
     private const val MAX_STRING_BYTES = 4 * 1024 * 1024 // 4 MB guard
     private const val MAX_ARRAY_ELEMENTS = 2_000_000L
+    private const val MAX_TENSOR_DIMS = 4
 
     private val SUPPORTED_ARCHITECTURES = setOf(
         "qwen35",
@@ -60,10 +60,13 @@ object GgufParser {
         if (!file.exists() || !file.isFile) {
             return invalidResult("Arquivo não encontrado: ${file.absolutePath}")
         }
-        return file.inputStream().use { parse(it) }
+        return file.inputStream().use { parseInternal(it, fileLength = file.length()) }
     }
 
-    fun parse(inputStream: InputStream): GgufInspectionResult {
+    fun parse(inputStream: InputStream): GgufInspectionResult =
+        parseInternal(inputStream, fileLength = null)
+
+    fun parseInternal(inputStream: InputStream, fileLength: Long? = null): GgufInspectionResult {
         val stream = if (inputStream is BufferedInputStream) inputStream else BufferedInputStream(inputStream, 64 * 1024)
         val reader = LittleEndianStreamReader(stream)
 
@@ -106,6 +109,7 @@ object GgufParser {
             var fileTypeCode: Int? = null
             var contextLengthHint: Int? = null
             var chatTemplate: String? = null
+            var alignment = 32L
 
             for (i in 0L until kvCount) {
                 val key = reader.readGgufString()
@@ -116,10 +120,72 @@ object GgufParser {
                     key == "general.architecture" && value is String -> architecture = value.trim()
                     key == "general.name" && value is String -> modelName = value.trim()
                     key == "general.file_type" && value is Number -> fileTypeCode = value.toInt()
+                    key == "general.alignment" && value is Number -> {
+                        val parsedAlign = value.toLong()
+                        if (parsedAlign <= 0L || (parsedAlign and (parsedAlign - 1L)) != 0L || parsedAlign > 65_536L) {
+                            throw GgufFormatException("Alinhamento GGUF inválido (general.alignment=$parsedAlign).")
+                        }
+                        alignment = parsedAlign
+                    }
                     key == "tokenizer.chat_template" && value is String -> chatTemplate = value
                     key.endsWith(".context_length") && value is Number -> {
                         val ctx = value.toInt()
                         if (ctx in 128..2_000_000) contextLengthHint = ctx
+                    }
+                }
+            }
+
+            // Valida todos os descritores de tensores após a seção KV
+            var maxTensorEndOffset = 0L
+            for (t in 0L until tensorCount) {
+                val tensorName = reader.readGgufString()
+                if (tensorName.isBlank()) {
+                    throw GgufFormatException("Descritor de tensor #$t com nome vazio.")
+                }
+                val nDims = reader.readUInt32AsInt()
+                if (nDims < 1 || nDims > MAX_TENSOR_DIMS) {
+                    throw GgufFormatException("Tensor '$tensorName' possui n_dims inválido: $nDims.")
+                }
+                var ne0 = 1L
+                var elementCount = 1L
+                for (d in 0 until nDims) {
+                    val dim = reader.readUInt64Raw()
+                    if (dim <= 0L) {
+                        throw GgufFormatException("Tensor '$tensorName' possui dimensão inválida ($dim).")
+                    }
+                    if (d == 0) ne0 = dim
+                    elementCount = runCatching { Math.multiplyExact(elementCount, dim) }
+                        .getOrElse { throw GgufFormatException("Overflow de dimensões no tensor '$tensorName'.") }
+                }
+                val ggmlType = reader.readUInt32AsInt()
+                val tensorBytes = computeTensorByteSize(ggmlType, ne0, elementCount, tensorName)
+                val tensorOffset = reader.readUInt64Raw()
+                if (tensorOffset < 0L) {
+                    throw GgufFormatException("Offset negativo no tensor '$tensorName': $tensorOffset.")
+                }
+                if (tensorOffset % alignment != 0L) {
+                    throw GgufFormatException("Offset $tensorOffset do tensor '$tensorName' não alinhado a $alignment bytes.")
+                }
+                val endRel = runCatching { Math.addExact(tensorOffset, tensorBytes) }
+                    .getOrElse { throw GgufFormatException("Overflow no intervalo de dados do tensor '$tensorName'.") }
+                if (endRel > maxTensorEndOffset) {
+                    maxTensorEndOffset = endRel
+                }
+            }
+
+            if (fileLength != null) {
+                val headerPlusDescriptors = reader.bytesRead
+                val dataOffset = alignUp(headerPlusDescriptors, alignment)
+                if (dataOffset > fileLength) {
+                    throw GgufFormatException("Seção de dados GGUF ($dataOffset) excede tamanho do arquivo ($fileLength bytes).")
+                }
+                if (tensorCount > 0L) {
+                    val requiredMinSize = runCatching { Math.addExact(dataOffset, maxTensorEndOffset) }
+                        .getOrElse { throw GgufFormatException("Overflow ao calcular tamanho mínimo esperado do arquivo GGUF.") }
+                    if (requiredMinSize > fileLength) {
+                        throw GgufFormatException(
+                            "Arquivo GGUF truncado: tensores exigem pelo menos $requiredMinSize bytes, arquivo tem $fileLength bytes.",
+                        )
                     }
                 }
             }
@@ -160,16 +226,71 @@ object GgufParser {
         } catch (e: GgufFormatException) {
             invalidResult(e.message ?: "Erro de formato GGUF.")
         } catch (_: EOFException) {
-            invalidResult("Arquivo GGUF truncado ou incompleto antes do fim dos metadados.")
+            invalidResult("Arquivo GGUF truncado ou incompleto antes do fim dos descritores/metadados.")
         } catch (t: Throwable) {
             invalidResult("Falha ao ler cabeçalho GGUF: ${t.message ?: t::class.java.simpleName}")
         }
+    }
+
+    private fun alignUp(offset: Long, alignment: Long): Long {
+        val rem = offset % alignment
+        return if (rem == 0L) offset else offset + (alignment - rem)
+    }
+
+    private fun computeTensorByteSize(
+        ggmlType: Int,
+        ne0: Long,
+        elementCount: Long,
+        tensorName: String,
+    ): Long {
+        // Bloco (blockElements, blockBytes) segundo ggml.h
+        val (blockElems, blockBytes) = when (ggmlType) {
+            0 -> 1L to 4L     // F32
+            1 -> 1L to 2L     // F16
+            2 -> 32L to 18L   // Q4_0
+            3 -> 32L to 20L   // Q4_1
+            6 -> 32L to 22L   // Q5_0
+            7 -> 32L to 24L   // Q5_1
+            8 -> 32L to 34L   // Q8_0
+            9 -> 32L to 36L   // Q8_1
+            10 -> 256L to 84L // Q2_K
+            11 -> 256L to 110L // Q3_K
+            12 -> 256L to 144L // Q4_K
+            13 -> 256L to 176L // Q5_K
+            14 -> 256L to 210L // Q6_K
+            15 -> 256L to 292L // Q8_K
+            16 -> 256L to 66L  // IQ2_XXS
+            17 -> 256L to 74L  // IQ2_XS
+            18 -> 256L to 50L  // IQ3_XXS
+            19 -> 256L to 56L  // IQ1_S
+            20 -> 32L to 18L   // IQ4_NL
+            21 -> 256L to 110L // IQ3_S
+            22 -> 256L to 82L  // IQ2_S
+            23 -> 256L to 136L // IQ4_XS
+            24 -> 1L to 1L     // I8
+            25 -> 1L to 2L     // I16
+            26 -> 1L to 4L     // I32
+            27 -> 1L to 8L     // I64
+            28 -> 1L to 8L     // F64
+            29 -> 256L to 56L  // IQ1_M
+            30 -> 1L to 2L     // BF16
+            34 -> 32L to 18L   // TQ1_0 / Q4_0 compat
+            35 -> 256L to 66L  // TQ2_0 compat
+            else -> throw GgufFormatException("Tipo GGML desconhecido/não suportado ($ggmlType) no tensor '$tensorName'.")
+        }
+        if (ne0 % blockElems != 0L || elementCount % blockElems != 0L) {
+            throw GgufFormatException("Tensor '$tensorName' incompatível com bloco GGML $blockElems (ne0=$ne0).")
+        }
+        val numBlocks = elementCount / blockElems
+        return runCatching { Math.multiplyExact(numBlocks, blockBytes) }
+            .getOrElse { throw GgufFormatException("Overflow de bytes no tensor '$tensorName'.") }
     }
 
     private fun shouldKeepMetadataKey(key: String): Boolean =
         key == "general.architecture" ||
             key == "general.name" ||
             key == "general.file_type" ||
+            key == "general.alignment" ||
             key == "tokenizer.chat_template" ||
             key.endsWith(".context_length")
 
@@ -225,7 +346,8 @@ object GgufParser {
     private class GgufFormatException(message: String) : IllegalArgumentException(message)
 
     private class LittleEndianStreamReader(private val stream: InputStream) {
-        private val scratch = ByteArray(8)
+        var bytesRead: Long = 0L
+            private set
 
         fun readExact(len: Int): ByteArray {
             val out = ByteArray(len)
@@ -234,6 +356,7 @@ object GgufParser {
                 val n = stream.read(out, offset, len - offset)
                 if (n < 0) throw EOFException("Unexpected EOF")
                 offset += n
+                bytesRead += n
             }
             return out
         }
@@ -246,6 +369,7 @@ object GgufParser {
                 val n = stream.read(buf, 0, chunk)
                 if (n < 0) throw EOFException("Unexpected EOF while skipping")
                 remaining -= n
+                bytesRead += n
             }
         }
 

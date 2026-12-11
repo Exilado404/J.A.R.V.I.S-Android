@@ -1,67 +1,46 @@
-# ESTADO ATUAL DO PROJETO J.A.R.V.I.S. (AUDITORIA INICIAL)
+# ESTADO ATUAL DO PROJETO J.A.R.V.I.S. (v2.0 — Room v4)
 
-Data da auditoria: 2026-12-09
+Data de atualização: 2026-12-10
 
 ## 1. Identidade, Pacotes e Assinatura
-- **Módulo Gradle:** `:app` (estrutura single-module).
+- **Módulo Gradle:** `:app` (estrutura single-module) + backend independente `/cloudflare`.
 - **Namespace:** `com.example` (`app/build.gradle.kts`).
 - **applicationId:** `com.aistudio.jarvis.k7m2px` (`app/build.gradle.kts`).
-- **Activity principal:** `com.example.MainActivity` com `JarvisApplication` configurada no `AndroidManifest.xml`.
+- **Versão:** `versionCode = 2`, `versionName = "2.0"`.
+- **Activity principal:** `com.example.MainActivity` com `JarvisApplication` (`enableEdgeToEdge()`, `android:allowBackup="false"`, permissão `CAMERA` + `RECORD_AUDIO` em runtime, sem `MANAGE_EXTERNAL_STORAGE`).
 - **Assinatura:** `signingConfigs` configurados (`release` via `KEYSTORE_PATH`/`my-upload-key.jks` e `debugConfig` via `debug.keystore`). Preservados integralmente.
-- **Backup:** `android:allowBackup="false"` no `AndroidManifest.xml`.
 
-## 2. Versões de Toolchain e Bibliotecas (`gradle/libs.versions.toml` e `gradle-wrapper.properties`)
-- **Gradle Wrapper:** `9.3.1`
-- **Android Gradle Plugin (AGP):** `9.1.1`
-- **Kotlin / Compose Compiler Plugin:** `2.4.21`
-- **KSP:** `2.3.14`
-- **Room:** `2.7.0` (`room-runtime`, `room-ktx`, `room-compiler` via KSP). `room-testing` ainda não configurado.
+## 2. Versões de Toolchain e Bibliotecas
+- **Gradle Wrapper:** `9.3.1` | **AGP:** `9.1.1` | **Kotlin / Compose:** `2.4.21` | **KSP:** `2.3.14`.
 - **SDK:** `compileSdk = 36` (`minorApiLevel = 1`), `minSdk = 24`, `targetSdk = 36`.
-- **Navigation Compose:** `2.8.9`
-- **Coroutines:** `1.10.2`
-- **Robolectric:** `4.16.1`
+- **Room:** `2.7.0` (`room-runtime`, `room-ktx`, `room-compiler`, `room-testing`), `exportSchema = true`.
+- **Motores locais & Mídia:**
+  - `llamacpp-kotlin` (inferência local GGUF, ex.: **Qwen3.5-4B Q4_K_M**).
+  - `whisper-android` + `AudioRecord` PCM16 WAV offline.
+  - `onnxruntime-android` (modelos ONNX e síntese neural **Piper TTS** `.onnx` + `.onnx.json` via `AudioTrack`).
+  - `pdfbox-android`, `poi` (HSSF/HWPF/HSLF), OOXML (`docx`/`xlsx`/`pptx`), ML Kit Text Recognition (OCR offline).
+  - CameraX (`camera2`, `core`, `lifecycle`, `view`) + ZXing (`QrCameraScannerDialog`) para leitura de QR Code de pareamento.
+- **Criptografia:** BouncyCastle `1.87` (`Ed25519`, `X25519`, `HKDF-SHA256`, `HChaCha20` + `XChaCha20-Poly1305`) + `AndroidKeyStore` (`AES-256-GCM`).
 
-## 3. Banco de Dados Room (`app/src/main/java/com/example/data/local/`)
-- **Classe do banco:** `JarvisDatabase`
-- **Versão atual:** `1`
-- **exportSchema:** `false` (não havia configuração de `room.schemaLocation` nem pasta `app/schemas/`).
-- **Entidades:**
-  - `ConversationEntity` (`conversations`)
-  - `MessageEntity` (`messages`, FK `CASCADE` para `conversations`)
-  - `TaskEntity` (`tasks`)
-  - `TaskStepEntity` (`task_steps`, FK `CASCADE` para `tasks`)
-  - `MemoryEntity` (`memory_entries`) e `MemoryFtsEntity` (`memory_fts`, `@Fts4`, tokenizer `unicode61`)
-  - `AppSettingsEntity` (`app_settings`)
-  - `DiagnosticLogEntity` (`diagnostic_logs`)
-- **Diagnóstico de evolução necessária na Memória:**
-  - `MemoryScope` atual mistura estado de sincronização com política de escopo: `LOCAL_ONLY`, `SHARED_PENDING`, `PRIVATE`.
-  - `SyncState` atual possui apenas: `LOCAL_ONLY`, `PENDING_SYNC`, `SYNC_DISABLED`.
-  - `MemoryDao.countPendingShared()` filtra por `scope = 'SHARED_PENDING'`.
-  - `JarvisTypeConverters` utiliza `Enum.valueOf()` direto sem fallback defensivo para valores desconhecidos.
+## 3. Banco de Dados Room (`jarvis_local.db`, versão 4)
+- **Migrações explícitas (sem `fallbackToDestructiveMigration()`):** `MIGRATION_1_2`, `MIGRATION_2_3`, `MIGRATION_3_4`.
+- **Entidades (20):**
+  - Núcleo: `conversations`, `messages`, `tasks`, `task_steps`, `memory_entries`, `memory_fts` (FTS4 `unicode61`), `app_settings`, `diagnostic_logs`.
+  - Governança & Modelos (v3): `local_models`, `paired_devices`, `sync_events`, `operation_logs`, `pending_approvals` (`argsHash`, `expiresAt`, `executionSummary`), `memory_history`, `memory_conflicts`, `saf_grants`.
+  - Tombstones & Índice de Documentos (v4): `sync_tombstones`, `document_sources`, `document_chunks`, `document_chunks_fts` (FTS4 `unicode61` com triggers).
 
-## 4. Inferência e Injeção de Dependências
-- **Contrato atual:** `InferenceEngine` (`state: StateFlow<EngineState>`, `diagnostics: StateFlow<EngineDiagnostics>`, `checkAvailability()`, `loadModel(config)`, `generateStream(request)`, `cancelGeneration()`, `unloadModel()`, `getDiagnostics()`).
-- **Lacunas identificadas:**
-  - Não existe `InferenceEngineFactory` nem catálogo/seleção intercambiável de motores (`EngineType` / backend nativo vs indisponível).
-  - `JarvisContainer` instancia `UnavailableInferenceEngine()` diretamente como default fixo.
-  - `EngineState` não possui `NOT_LOADED` e `LOADING` explícitos conforme o ciclo padronizado (`UNAVAILABLE`, `NOT_LOADED`, `LOADING`, `READY`, `GENERATING`, `ERROR`, etc.).
-  - `InferenceErrorCode` usa `NATIVE_ENGINE_NOT_INTEGRATED` em vez de `NATIVE_RUNTIME_NOT_AVAILABLE`.
-  - Faltam métodos padronizados esperados pela evolução (`load(model)`, `generate(messages, parameters)`, `unload()`, mantendo compatibilidade com os chamadores existentes).
+## 4. Inferência, Voz, TTS e Gestão de RAM
+- **`LlamaCppInferenceEngine`** + **`GgufParser`** (validação rigorosa de cabeçalho, pares KV, descritores de tensores, alinhamento e bounds).
+- **`ModelManager`** + `ModelImportWorker` (cópia por streaming SAF -> `filesDir/models/`, SHA-256 real em disco, bloqueio de exclusão se modelo ativo estiver carregado).
+- **`WhisperVoiceManager`** (gravação PCM16 + transcrição local GGML) e **`PiperTtsManager`** (G2P PT-BR + sessão Piper ONNX + `AudioTrack`, erro explícito sem voz configurada).
+- **`EngineResourceCoordinator`**: monitora RAM disponível (`ActivityManager.MemoryInfo`) e descarrega sessões secundárias ociosas (`Whisper` / `Piper`) antes de carregar o **Qwen3.5** em aparelhos de 6 GB RAM (Infinix HOT 50).
 
-## 5. `AgentRuntime` (`app/src/main/java/com/example/agent/AgentRuntime.kt`)
-- **Lacunas identificadas:**
-  - Ausência de `Mutex` ou trava de exclusividade: duas chamadas concorrentes a `submitUserMessage()` podem executar em paralelo e corromper o estado `_processingState`.
-  - Não há retorno/estado identificável `BUSY` quando uma geração já está em andamento.
-  - O bloco `catch (t: Throwable)` captura `CancellationException` junto com erros comuns, gravando mensagem como `MessageStatus.ERROR` e impedindo o cancelamento estruturado de corrotinas.
-  - Faltam garantias explícitas de limpeza em `finally`.
+## 5. Runtime Agêntico, Ferramentas e Segurança
+- **21 ferramentas em `ToolFactory` (`ToolRegistry`):** leitura/criação/edição/cópia/movimentação/exclusão SAF, busca web com proteção anti-SSRF IPv4/IPv6 + redirecionamentos verificados (`InternetSearchManager`), memória (`SHARED_SCOPE_BLOCKED` para criação/promoção pelo LLM), tarefas, e indexação/busca/comparação/resumo de documentos (`index_saf_document`, `search_documents`, `compare_documents`, `summarize_document`).
+- **`PermissionManager`:** claim atômico CAS (single-use) em `pending_approvals`, validação de integridade `argsHash` (RFC 8785 + SHA-256) e expiração (`expiresAt`).
+- **`AuditLogger`:** redação recursiva de chaves e padrões inline sensíveis antes de persistir em `operation_logs` e `operations.jsonl`.
 
-## 6. Dependências Gradle e Metadados
-- **Plugins ativos em `app/build.gradle.kts`:** `android.application`, `kotlin.compose`, `google.devtools.ksp`, `secrets`, `google.services`.
-- **Observação crítica:** Nenhuma classe Kotlin em `app/src/main` usa Firebase, Gemini API, Google Services ou campos de `BuildConfig` vindos de `.env`. As dependências Firebase/Retrofit/OkHttp já estavam comentadas no `app/build.gradle.kts`, mas os plugins `google-services` e `secrets` ainda estavam aplicados sem uso (gerando warning de `google-services.json` ausente no build).
-- **Metadados (`metadata.json`):** contém `majorCapabilities: ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]` exigido pela plataforma host do AI Studio para funcionamento do ambiente do applet.
-
-## 7. Testes Existentes (`app/src/test/java/com/example/`)
-- `ExampleUnitTest.kt` (1 teste unitário simples).
-- `ExampleRobolectricTest.kt` (1 teste Robolectric de recurso `app_name`).
-- `JarvisFoundationTest.kt` (6 testes Robolectric/Compose/Room cobrindo navegação, chat sem simulação de IA, tarefas, memórias FTS4, diagnóstico e persistência após reabertura do banco).
-- **Ausências:** não há testes de migration do Room, conversão de `SHARED_PENDING` -> `SHARED` + `PENDING_SYNC`, cancelamento de geração com relançamento de `CancellationException`, nem bloqueio concorrente (`BUSY`).
+## 6. Sincronização E2EE (`Cloudflare Workers + D1`)
+- Worker em `/cloudflare` com migrações `0001_init.sql` e `0002_hardening.sql`.
+- Identidade protegida por `AndroidKeyStore` sem fallback efêmero silencioso em produção (`SecretStorageException`).
+- Pareamento com QR assinado em `Ed25519` e janela de expiração (`challengeId`, `issuedAt`, `expiresAt`, `signatureB64`) + SAS de 6 dígitos + tombstones `DELETE` e confirmação estrita por `accepted` no push.

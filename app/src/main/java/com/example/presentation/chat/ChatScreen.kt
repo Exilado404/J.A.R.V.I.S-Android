@@ -40,6 +40,8 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -89,7 +91,12 @@ fun ChatScreen(
     onAttachUri: (Uri, String) -> Unit = { _, _ -> },
     onClearAttachment: () -> Unit = {},
     onToggleVoiceRecording: () -> Unit = {},
+    onCancelVoiceRecording: () -> Unit = {},
     onConsumeVoiceDraft: () -> Unit = {},
+    onSpeakText: (String) -> Unit = {},
+    onStopSpeaking: () -> Unit = {},
+    onToggleAutoSpeak: (Boolean) -> Unit = {},
+    onTranslateMessage: (String, String) -> Unit = { _, _ -> },
     onSearchQueryChange: (String) -> Unit = {},
     onToggleThinking: (Boolean) -> Unit = {},
     onResolveApproval: (String, Boolean) -> Unit = { _, _ -> },
@@ -187,7 +194,17 @@ fun ChatScreen(
                         modifier = Modifier.testTag("chat_engine_state_label"),
                     )
                 }
-                Row {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (uiState.hasPiperVoice) {
+                        FilterChip(
+                            selected = uiState.autoSpeakEnabled,
+                            onClick = { onToggleAutoSpeak(!uiState.autoSpeakEnabled) },
+                            leadingIcon = { Icon(Icons.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Voz") },
+                            modifier = Modifier.testTag("auto_speak_chip"),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
                     if (uiState.activeModel?.supportsThinkingHint == true) {
                         FilterChip(
                             selected = uiState.thinkingEnabled,
@@ -323,25 +340,48 @@ fun ChatScreen(
                     modifier = Modifier.fillMaxSize().testTag("chat_message_list"),
                 ) {
                     items(displayList, key = { it.id }) { message ->
-                        MessageBubble(message = message)
+                        MessageBubble(
+                            message = message,
+                            canSpeak = uiState.hasPiperVoice && message.content.isNotBlank(),
+                            isSpeaking = uiState.isSpeakingTts,
+                            canTranslate = uiState.engineState == EngineState.READY && message.content.isNotBlank(),
+                            onSpeak = { onSpeakText(message.content) },
+                            onStopSpeak = onStopSpeaking,
+                            onTranslate = { onTranslateMessage(message.content, "Português (BR)") },
+                        )
                     }
                 }
             }
         }
 
         if (uiState.isRecordingVoice || uiState.isTranscribingVoice) {
-            AssistChip(
-                onClick = {},
-                label = {
-                    Text(
-                        if (uiState.isRecordingVoice) {
-                            "Gravando áudio offline (toque em Parar para transcrever com Whisper)…"
-                        } else {
-                            "Transcrevendo fala localmente (Whisper)…"
-                        },
-                    )
-                },
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                AssistChip(
+                    onClick = {},
+                    modifier = Modifier.weight(1f),
+                    label = {
+                        Text(
+                            if (uiState.isRecordingVoice) {
+                                "Gravando áudio offline (toque Parar para transcrever)…"
+                            } else {
+                                "Transcrevendo fala localmente (Whisper)…"
+                            },
+                        )
+                    },
+                )
+                OutlinedButton(
+                    onClick = onCancelVoiceRecording,
+                    modifier = Modifier.testTag("cancel_voice_button"),
+                ) {
+                    Icon(Icons.Filled.Close, contentDescription = "Cancelar voz", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Cancelar")
+                }
+            }
         }
 
         if (uiState.attachmentName != null) {
@@ -478,7 +518,15 @@ private fun EmptyChatState(engineState: EngineState, modifier: Modifier = Modifi
 }
 
 @Composable
-private fun MessageBubble(message: MessageEntity) {
+private fun MessageBubble(
+    message: MessageEntity,
+    canSpeak: Boolean = false,
+    isSpeaking: Boolean = false,
+    canTranslate: Boolean = false,
+    onSpeak: () -> Unit = {},
+    onStopSpeak: () -> Unit = {},
+    onTranslate: () -> Unit = {},
+) {
     val isUser = message.role == MessageRole.USER
     val containerColor = when (message.role) {
         MessageRole.USER -> MaterialTheme.colorScheme.primaryContainer
@@ -520,6 +568,35 @@ private fun MessageBubble(message: MessageEntity) {
                     Text(text = bodyText, style = MaterialTheme.typography.bodyLarge)
                 } else {
                     MarkdownBlockText(markdown = bodyText)
+                }
+                if (!isUser && message.status == MessageStatus.COMPLETED && (canSpeak || canTranslate)) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (canSpeak) {
+                            TextButton(
+                                onClick = if (isSpeaking) onStopSpeak else onSpeak,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isSpeaking) Icons.Filled.Stop else Icons.Filled.VolumeUp,
+                                    contentDescription = if (isSpeaking) "Parar leitura" else "Ouvir com Piper TTS",
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isSpeaking) "Parar" else "Ouvir", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        if (canTranslate) {
+                            TextButton(
+                                onClick = onTranslate,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Icon(Icons.Filled.Translate, contentDescription = "Traduzir offline com Qwen3.5", modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Traduzir", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
                 }
             }
         }

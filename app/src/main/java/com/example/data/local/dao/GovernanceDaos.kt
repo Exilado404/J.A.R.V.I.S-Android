@@ -41,6 +41,47 @@ interface PendingApprovalDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(approval: PendingApprovalEntity)
 
+    @Query(
+        """
+        UPDATE pending_approvals
+        SET status = 'EXECUTING', resolvedAt = :now
+        WHERE id = :id AND status = 'PENDING' AND (expiresAt <= 0 OR expiresAt > :now)
+        """,
+    )
+    suspend fun claimPendingForExecution(id: String, now: Long): Int
+
+    @Query(
+        """
+        UPDATE pending_approvals
+        SET status = :finalStatus, resolvedAt = :resolvedAt, executionSummary = :executionSummary
+        WHERE id = :id AND status = 'EXECUTING'
+        """,
+    )
+    suspend fun finishExecuting(
+        id: String,
+        finalStatus: ApprovalStatus,
+        resolvedAt: Long,
+        executionSummary: String,
+    ): Int
+
+    @Query(
+        """
+        UPDATE pending_approvals
+        SET status = 'DENIED', resolvedAt = :resolvedAt, executionSummary = :reason
+        WHERE id = :id AND status = 'PENDING'
+        """,
+    )
+    suspend fun denyPending(id: String, resolvedAt: Long, reason: String = "Negada pelo usuário"): Int
+
+    @Query(
+        """
+        UPDATE pending_approvals
+        SET status = 'EXPIRED', resolvedAt = :now, executionSummary = 'Solicitação expirada'
+        WHERE status = 'PENDING' AND expiresAt > 0 AND expiresAt <= :now
+        """,
+    )
+    suspend fun expireStalePending(now: Long): Int
+
     @Query("UPDATE pending_approvals SET status = :status, resolvedAt = :resolvedAt WHERE id = :id")
     suspend fun resolve(id: String, status: ApprovalStatus, resolvedAt: Long)
 }

@@ -235,5 +235,89 @@ object JarvisMigrations {
         }
     }
 
-    val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+    val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            // 1. Campos de integridade, expiração e resumo em pending_approvals
+            db.execSQL("ALTER TABLE `pending_approvals` ADD COLUMN `argsHash` TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE `pending_approvals` ADD COLUMN `expiresAt` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `pending_approvals` ADD COLUMN `executionSummary` TEXT NOT NULL DEFAULT ''")
+
+            // 2. Tombstones de exclusão para sincronização E2EE
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `sync_tombstones` (
+                    `globalId` TEXT NOT NULL,
+                    `memoryVersion` INTEGER NOT NULL,
+                    `deletedAt` INTEGER NOT NULL,
+                    `syncState` TEXT NOT NULL,
+                    PRIMARY KEY(`globalId`)
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_sync_tombstones_syncState_deletedAt` ON `sync_tombstones` (`syncState`, `deletedAt`)",
+            )
+
+            // 3. Índice local de documentos com chunks e FTS4
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `document_sources` (
+                    `documentUri` TEXT NOT NULL,
+                    `treeUri` TEXT NOT NULL,
+                    `displayName` TEXT NOT NULL,
+                    `formatLabel` TEXT NOT NULL,
+                    `sizeBytes` INTEGER NOT NULL,
+                    `contentSha256` TEXT NOT NULL,
+                    `totalChunks` INTEGER NOT NULL,
+                    `ocrApplied` INTEGER NOT NULL,
+                    `indexedAt` INTEGER NOT NULL,
+                    `updatedAt` INTEGER NOT NULL,
+                    PRIMARY KEY(`documentUri`)
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_document_sources_treeUri_updatedAt` ON `document_sources` (`treeUri`, `updatedAt`)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_document_sources_contentSha256` ON `document_sources` (`contentSha256`)",
+            )
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `document_chunks` (
+                    `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                    `documentUri` TEXT NOT NULL,
+                    `documentName` TEXT NOT NULL,
+                    `chunkIndex` INTEGER NOT NULL,
+                    `citationLabel` TEXT NOT NULL,
+                    `content` TEXT NOT NULL,
+                    `createdAt` INTEGER NOT NULL,
+                    FOREIGN KEY(`documentUri`) REFERENCES `document_sources`(`documentUri`) ON UPDATE NO ACTION ON DELETE CASCADE
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_document_chunks_documentUri_chunkIndex` ON `document_chunks` (`documentUri`, `chunkIndex`)",
+            )
+
+            db.execSQL(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS `document_chunks_fts` USING FTS4(`documentName` TEXT NOT NULL, `citationLabel` TEXT NOT NULL, `content` TEXT NOT NULL, tokenize=unicode61, content=`document_chunks`)",
+            )
+            db.execSQL(
+                "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_document_chunks_fts_BEFORE_UPDATE BEFORE UPDATE ON `document_chunks` BEGIN DELETE FROM `document_chunks_fts` WHERE `docid`=OLD.`rowid`; END",
+            )
+            db.execSQL(
+                "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_document_chunks_fts_BEFORE_DELETE BEFORE DELETE ON `document_chunks` BEGIN DELETE FROM `document_chunks_fts` WHERE `docid`=OLD.`rowid`; END",
+            )
+            db.execSQL(
+                "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_document_chunks_fts_AFTER_UPDATE AFTER UPDATE ON `document_chunks` BEGIN INSERT INTO `document_chunks_fts`(`docid`, `documentName`, `citationLabel`, `content`) VALUES (NEW.`rowid`, NEW.`documentName`, NEW.`citationLabel`, NEW.`content`); END",
+            )
+            db.execSQL(
+                "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_document_chunks_fts_AFTER_INSERT AFTER INSERT ON `document_chunks` BEGIN INSERT INTO `document_chunks_fts`(`docid`, `documentName`, `citationLabel`, `content`) VALUES (NEW.`rowid`, NEW.`documentName`, NEW.`citationLabel`, NEW.`content`); END",
+            )
+        }
+    }
+
+    val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
 }
